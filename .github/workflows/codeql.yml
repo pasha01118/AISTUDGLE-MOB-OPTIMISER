@@ -56,7 +56,7 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Build with Gradle (Debug)
-        run: ./gradlew clean :app:assembleDebug
+        run: ./gradlew clean :app:assembleDebug --stacktrace
         # If your build.gradle expects the keystore at a different path,
         # adjust the path here or move the generated file accordingly.
 
