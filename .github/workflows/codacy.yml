@@ -1,3 +1,7 @@
+# This workflow uses actions that are not certified by GitHub.
+# They are provided by a third-party and are governed by
+# separate terms of service, privacy policy, and support documentation.
+
 name: Codacy Security Scan
 
 on:
@@ -16,10 +20,9 @@ jobs:
     name: Codacy Security Scan
     runs-on: ubuntu-latest
     permissions:
-      contents: read          # Required for actions/checkout
-      security-events: write  # Required to upload SARIF
-      actions: read           # Required for private repos (run status)
-
+      contents: read
+      security-events: write
+      actions: read
     steps:
       # 1. Checkout the exact commit to be analyzed.
       #    For PRs, analyze the head commit (not the merge commit).
@@ -38,35 +41,36 @@ jobs:
           output: results.sarif        # Default output filename
           format: sarif
           gh-code-scanning-compat: true
-          max-allowed-issues: 2147483647  # Never fail the step on findings
+          max-allowed-issues: 2147483647
 
-      # 3. Merge SARIF runs into a single run.
-      #    Codacy emits one run per engine; GitHub rejects multiple runs
-      #    sharing the same category since 2025-07-22.
-      - name: Merge SARIF runs into single run
+      - name: Validate SARIF and detect results
+        id: sarif_check
+        shell: bash
         run: |
-          # If Codacy produced no file (clean scan), create a minimal valid SARIF
-          if [ ! -s results.sarif ]; then
-            echo '{"$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"Codacy","rules":[]}},"results":[]}]}' > results.sarif
+          set +e
+          has_results="false"
+          should_upload="true"
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
+              should_upload="false"
+            fi
           fi
 
-          jq '
-            if (.runs | length) > 1 then
-              .runs = [{
-                "tool": {
-                  "driver": {
-                    "name": "Codacy",
-                    "informationUri": "https://www.codacy.com",
-                    "rules": ([.runs[].tool.driver.rules[]?] | unique_by(.id))
-                  }
-                },
-                "results": [.runs[].results[]?]
-              }]
-            else . end
-          ' results.sarif > merged.sarif && mv merged.sarif results.sarif
+          if [ -f results.sarif ] && jq empty results.sarif 2>/dev/null; then
+            count=$(jq '[.runs[]?.results[]?] | length' results.sarif 2>/dev/null || echo 0)
+            if [ -n "$count" ] && [ "$count" -gt 0 ]; then
+              has_results="true"
+            fi
+          fi
 
-      # 4. Upload the merged SARIF to GitHub code scanning.
-      - name: Upload SARIF results file
+          echo "has_results=$has_results"
+          echo "should_upload=$should_upload"
+          echo "has_results=$has_results" >> "$GITHUB_OUTPUT"
+          echo "should_upload=$should_upload" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SARIF to GitHub
+        if: steps.sarif_check.outputs.has_results == 'true' && steps.sarif_check.outputs.should_upload == 'true'
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif
