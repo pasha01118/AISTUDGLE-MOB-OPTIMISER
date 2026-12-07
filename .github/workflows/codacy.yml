@@ -6,11 +6,11 @@ name: Codacy Security Scan
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
   schedule:
-    - cron: '0 6 * * 1'
+    - cron: '19 12 * * 1'
 
 permissions:
   contents: read
@@ -24,14 +24,21 @@ jobs:
       security-events: write
       actions: read
     steps:
+      # 1. Checkout the exact commit to be analyzed.
+      #    For PRs, analyze the head commit (not the merge commit).
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      # 2. Run the Codacy Analysis CLI.
+      #    This writes a SARIF file containing findings.
       - name: Run Codacy Analysis CLI
-        uses: codacy/codacy-analysis-cli-action@v4
+        uses: codacy/analysis-cli-action@v1
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          output: results.sarif
+          upload: true                 # Upload results to Codacy dashboard
+          output: results.sarif        # Default output filename
           format: sarif
           gh-code-scanning-compat: true
           max-allowed-issues: 2147483647
