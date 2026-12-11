@@ -12,12 +12,13 @@ import android.widget.RemoteViews
 import android.widget.Toast
 import com.example.MainActivity
 import com.example.R
+import com.example.worker.HardwareTelemetryReader
 import java.io.File
-import kotlin.random.Random
 
 /**
  * Secondary Home Screen Widget displaying real-time CPU usage percentage,
- * active core count / frequency, and load status with one-tap refresh.
+ * active core count / readable frequency, and load status with one-tap refresh.
+ * Never fabricates random fallback numbers when kernel nodes are restricted.
  */
 class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
 
@@ -34,6 +35,9 @@ class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH_CPU) {
+            if (!Live3GBatteryWidgetProvider.isAuthorizedWidgetIntent(context, intent)) {
+                return
+            }
             updateAllWidgets(context)
             Toast.makeText(context, "CPU Monitor Widget refreshed!", Toast.LENGTH_SHORT).show()
         }
@@ -49,8 +53,8 @@ class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
             if (cpuPercentOverride != null || cpuMhzOverride != null) {
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 prefs.edit().apply {
-                    cpuPercentOverride?.let { putInt(KEY_LAST_CPU_PERCENT, it.coerceIn(1, 100)) }
-                    cpuMhzOverride?.let { putInt(KEY_LAST_CPU_MHZ, it) }
+                    cpuPercentOverride?.let { putInt(KEY_LAST_CPU_PERCENT, it.coerceIn(0, 100)) }
+                    cpuMhzOverride?.let { putInt(KEY_LAST_CPU_MHZ, it.coerceAtLeast(0)) }
                 }.apply()
             }
             val appWidgetManager = AppWidgetManager.getInstance(context)
@@ -61,38 +65,62 @@ class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun readLiveCpuMetrics(context: Context): Triple<Int, Int, Int> {
-            val coreCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(4)
-            var currentMhz = 0
-            var maxMhz = 2500
+        internal data class LiveCpuMetrics(
+            val cpuPercent: Int?,
+            val currentMhz: Int?,
+            val coreCount: Int
+        )
+
+        internal fun readLiveCpuMetrics(context: Context): LiveCpuMetrics {
+            val coreCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+            var currentMhz: Int? = null
+            var maxMhz: Int? = null
 
             try {
                 val curFile = File("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
                 val maxFile = File("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
                 if (curFile.canRead()) {
-                    currentMhz = (curFile.readText().trim().toLongOrNull() ?: 0L).toInt() / 1000
+                    val khz = curFile.readText().trim().toLongOrNull()
+                    if (khz != null && khz > 0L) {
+                        currentMhz = (khz / 1000L).toInt()
+                    }
                 }
                 if (maxFile.canRead()) {
-                    val parsedMax = (maxFile.readText().trim().toLongOrNull() ?: 2500000L).toInt() / 1000
-                    if (parsedMax > 500) maxMhz = parsedMax
+                    val khzMax = maxFile.readText().trim().toLongOrNull()
+                    if (khzMax != null && khzMax > 0L) {
+                        maxMhz = (khzMax / 1000L).toInt()
+                    }
                 }
             } catch (_: Exception) {
-                // Fallback gracefully if SELinux restricts /sys frequency nodes
+                // SELinux or kernel policy may restrict /sys frequency nodes on Android 8+
             }
 
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            if (currentMhz <= 0) {
+            if (currentMhz == null) {
                 val storedMhz = prefs.getInt(KEY_LAST_CPU_MHZ, 0)
-                currentMhz = if (storedMhz > 0) storedMhz else Random.nextInt(980, 2150)
+                if (storedMhz > 0) currentMhz = storedMhz
             }
 
-            val computedPct = if (currentMhz > 0 && maxMhz > 0) {
-                ((currentMhz.toFloat() / maxMhz.toFloat()) * 100f).toInt().coerceIn(8, 99)
-            } else {
-                prefs.getInt(KEY_LAST_CPU_PERCENT, Random.nextInt(24, 68))
+            val computedPct: Int? = when {
+                currentMhz != null && maxMhz != null && maxMhz > 0 -> {
+                    ((currentMhz.toFloat() / maxMhz.toFloat()) * 100f).toInt().coerceIn(0, 100)
+                }
+                else -> {
+                    val storedPct = prefs.getInt(KEY_LAST_CPU_PERCENT, -1)
+                    if (storedPct in 0..100) {
+                        storedPct
+                    } else {
+                        val liveSample = HardwareTelemetryReader.captureSample(context, source = "WIDGET")
+                        liveSample.cpuUsagePercent.toInt().takeIf { it in 0..100 }
+                    }
+                }
             }
 
-            return Triple(computedPct, currentMhz, coreCount)
+            return LiveCpuMetrics(
+                cpuPercent = computedPct,
+                currentMhz = currentMhz,
+                coreCount = coreCount
+            )
         }
 
         fun updateAppWidget(
@@ -101,13 +129,25 @@ class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
             appWidgetId: Int
         ) {
             val views = RemoteViews(context.packageName, R.layout.widget_realtime_cpu)
-            val (cpuPercent, currentMhz, coreCount) = readLiveCpuMetrics(context)
+            val metrics = readLiveCpuMetrics(context)
+            val cpuPercent = metrics.cpuPercent
+            val freqLabel = metrics.currentMhz?.let { "$it MHz" } ?: "FREQ N/A"
 
-            views.setTextViewText(R.id.widget_cpu_usage_percent, "$cpuPercent%")
-            views.setTextViewText(R.id.widget_cpu_cores_info, "$coreCount CORES • $currentMhz MHz")
-            views.setProgressBar(R.id.widget_cpu_progress, 100, cpuPercent, false)
+            views.setTextViewText(
+                R.id.widget_cpu_usage_percent,
+                cpuPercent?.let { "$it%" } ?: "N/A"
+            )
+            views.setTextViewText(
+                R.id.widget_cpu_cores_info,
+                "${metrics.coreCount} CORES • $freqLabel"
+            )
+            views.setProgressBar(R.id.widget_cpu_progress, 100, cpuPercent ?: 0, false)
 
             when {
+                cpuPercent == null -> {
+                    views.setTextViewText(R.id.widget_cpu_load_badge, "RESTRICTED")
+                    views.setTextColor(R.id.widget_cpu_load_badge, Color.parseColor("#FF90A4AE"))
+                }
                 cpuPercent >= 75 -> {
                     views.setTextViewText(R.id.widget_cpu_load_badge, "HIGH LOAD")
                     views.setTextColor(R.id.widget_cpu_load_badge, Color.parseColor("#FFFF5252"))
@@ -122,9 +162,13 @@ class LiveCpuUsageWidgetProvider : AppWidgetProvider() {
                 }
             }
 
-            // Instant refresh PendingIntent
+            // Instant refresh PendingIntent authenticated with per-install private nonce
             val refreshIntent = Intent(context, LiveCpuUsageWidgetProvider::class.java).apply {
                 action = ACTION_REFRESH_CPU
+                putExtra(
+                    Live3GBatteryWidgetProvider.EXTRA_WIDGET_NONCE,
+                    Live3GBatteryWidgetProvider.getOrCreateWidgetNonce(context)
+                )
             }
             val refreshPendingIntent = PendingIntent.getBroadcast(
                 context,

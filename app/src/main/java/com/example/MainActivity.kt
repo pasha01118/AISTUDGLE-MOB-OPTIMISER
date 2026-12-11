@@ -97,19 +97,40 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.api.FirebaseAiLogicEngine
+import com.example.data.firebase.FirebaseSyncRepository
+import com.example.data.firebase.authStateFlow
+import com.example.data.firebase.configureAppCheck
+import com.example.ui.screens.AppHibernationScreen
+import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.BatteryHealthDashboardScreen
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.DeepScanScreen
 import com.example.ui.screens.HardwareScreen
 import com.example.ui.screens.LogScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.AgentCoreScreen
 import com.example.ui.screens.WidgetsScreen
 import com.example.ui.theme.MyApplicationTheme
+import com.example.viewmodel.CloudSyncViewModel
 import com.example.viewmodel.OptimiserViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 
 enum class ScreenTab {
     DASHBOARD,
+    BATTERY_HEALTH,
+    DEEP_SCAN,
+    APP_HIBERNATION,
     HARDWARE,
     WIDGETS,
     AI_CHAT,
@@ -121,130 +142,193 @@ enum class ScreenTab {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
-            val viewModel: OptimiserViewModel = viewModel()
-            val isDark by viewModel.isDarkTheme.collectAsState()
-            val isHighContrast by viewModel.isHighContrast.collectAsState()
-            val isSentinelOpen by viewModel.isSentinelOpen.collectAsState()
-            val showSentinelFloatingButton by viewModel.showSentinelFloatingButton.collectAsState()
+            val auth = remember { Firebase.auth }
+            val currentUser by auth.authStateFlow()
+                .collectAsStateWithLifecycle(initialValue = auth.currentUser)
 
-            MyApplicationTheme(darkTheme = isDark, dynamicColor = !isHighContrast) {
-                var currentTab by remember { mutableStateOf(ScreenTab.DASHBOARD) }
-
-                BackHandler(enabled = currentTab != ScreenTab.DASHBOARD) {
-                    currentTab = ScreenTab.DASHBOARD
+            val user = currentUser
+            if (user == null) {
+                MyApplicationTheme(darkTheme = true, dynamicColor = true) {
+                    AuthScreen(
+                        onAuthSuccess = { /* AuthStateListener updates currentUser reactively */ }
+                    )
                 }
-
-                val activeBgColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.background
-                val navBarBgColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.surface
-                val navBarBorderColor = if (isHighContrast) Color.White else Color.Transparent
-
-                Scaffold(
-                    modifier = Modifier.fillMaxSize().background(activeBgColor),
-                    bottomBar = {
-                        NavigationBar(
-                            modifier = Modifier
-                                .border(1.dp, navBarBorderColor)
-                                .windowInsetsPadding(WindowInsets.navigationBars)
-                                .testTag("bottom_nav_bar"),
-                            containerColor = navBarBgColor
-                        ) {
-                            val items = listOf(
-                                Triple(ScreenTab.DASHBOARD, Icons.Filled.Speed, Icons.Outlined.Speed),
-                                Triple(ScreenTab.HARDWARE, Icons.Filled.Info, Icons.Outlined.Info),
-                                Triple(ScreenTab.WIDGETS, Icons.Filled.Home, Icons.Outlined.Home),
-                                Triple(ScreenTab.AI_CHAT, Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
-                                Triple(ScreenTab.AGENT_MIND, Icons.Filled.Psychology, Icons.Outlined.Psychology),
-                                Triple(ScreenTab.LOGS, Icons.Filled.History, Icons.Outlined.History),
-                                Triple(ScreenTab.SETTINGS, Icons.Filled.Settings, Icons.Outlined.Settings)
-                            )
-
-                            items.forEach { (tab, filledIcon, outlinedIcon) ->
-                                val isSelected = currentTab == tab
-                                val label = when (tab) {
-                                    ScreenTab.DASHBOARD -> "Optimise"
-                                    ScreenTab.HARDWARE -> "Specs"
-                                    ScreenTab.WIDGETS -> "Widgets"
-                                    ScreenTab.AI_CHAT -> "AI Agent"
-                                    ScreenTab.AGENT_MIND -> "Agent Core"
-                                    ScreenTab.LOGS -> "History"
-                                    ScreenTab.SETTINGS -> "Settings"
+            } else {
+                val uid = user.uid
+                key(uid) {
+                    val viewModel: OptimiserViewModel = viewModel()
+                    val cloudSyncViewModel: CloudSyncViewModel = viewModel(
+                        key = uid,
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(
+                                    this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
+                                ) {
+                                    "APPLICATION_KEY missing from CreationExtras"
                                 }
-
-                                NavigationBarItem(
-                                    selected = isSelected,
-                                    onClick = { currentTab = tab },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (isSelected) filledIcon else outlinedIcon,
-                                            contentDescription = label
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = label,
-                                            fontSize = 11.sp,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onPrimaryContainer,
-                                        selectedTextColor = if (isHighContrast) Color.Yellow else MaterialTheme.colorScheme.primary,
-                                        unselectedIconColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                        unselectedTextColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                        indicatorColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primaryContainer
-                                    ),
-                                    modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                                val databaseId = app.getString(R.string.firestore_database_id)
+                                val firestoreDb = FirebaseFirestore.getInstance(databaseId)
+                                CloudSyncViewModel(
+                                    repository = FirebaseSyncRepository(firestoreDb),
+                                    currentUserId = uid
                                 )
                             }
                         }
+                    )
+
+                    val isDark by viewModel.isDarkTheme.collectAsState()
+                    val isHighContrast by viewModel.isHighContrast.collectAsState()
+                    val isSentinelOpen by viewModel.isSentinelOpen.collectAsState()
+
+                    LaunchedEffect(uid) {
+                        viewModel.loadUserGeminiKeyForUid(uid)
                     }
-                ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-                        Crossfade(
-                            targetState = currentTab,
-                            animationSpec = tween(durationMillis = 150),
-                            modifier = Modifier.fillMaxSize()
-                        ) { tab ->
-                            when (tab) {
-                                ScreenTab.DASHBOARD -> DashboardScreen(
-                                    viewModel = viewModel,
-                                    onNavigateToLogs = { currentTab = ScreenTab.LOGS },
+
+                    MyApplicationTheme(darkTheme = isDark, dynamicColor = !isHighContrast) {
+                        var currentTab by remember { mutableStateOf(ScreenTab.DASHBOARD) }
+
+                        BackHandler(enabled = currentTab != ScreenTab.DASHBOARD) {
+                            currentTab = ScreenTab.DASHBOARD
+                        }
+
+                        val activeBgColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.background
+                        val navBarBgColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.surface
+                        val navBarBorderColor = if (isHighContrast) Color.White else Color.Transparent
+
+                        Scaffold(
+                            modifier = Modifier.fillMaxSize().background(activeBgColor),
+                            bottomBar = {
+                                NavigationBar(
+                                    modifier = Modifier
+                                        .border(1.dp, navBarBorderColor)
+                                        .windowInsetsPadding(WindowInsets.navigationBars)
+                                        .testTag("bottom_nav_bar"),
+                                    containerColor = navBarBgColor
+                                ) {
+                                    val items = listOf(
+                                        Triple(ScreenTab.DASHBOARD, Icons.Filled.Speed, Icons.Outlined.Speed),
+                                        Triple(ScreenTab.HARDWARE, Icons.Filled.Info, Icons.Outlined.Info),
+                                        Triple(ScreenTab.WIDGETS, Icons.Filled.Home, Icons.Outlined.Home),
+                                        Triple(ScreenTab.AI_CHAT, Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
+                                        Triple(ScreenTab.AGENT_MIND, Icons.Filled.Psychology, Icons.Outlined.Psychology),
+                                        Triple(ScreenTab.LOGS, Icons.Filled.History, Icons.Outlined.History),
+                                        Triple(ScreenTab.SETTINGS, Icons.Filled.Settings, Icons.Outlined.Settings)
+                                    )
+
+                                    items.forEach { (tab, filledIcon, outlinedIcon) ->
+                                        val isSelected = currentTab == tab
+                                        val label = when (tab) {
+                                            ScreenTab.DASHBOARD -> "Optimise"
+                                            ScreenTab.BATTERY_HEALTH -> "Battery"
+                                            ScreenTab.DEEP_SCAN -> "Deep Scan"
+                                            ScreenTab.APP_HIBERNATION -> "Hibernation"
+                                            ScreenTab.HARDWARE -> "Specs"
+                                            ScreenTab.WIDGETS -> "Widgets"
+                                            ScreenTab.AI_CHAT -> "AI Agent"
+                                            ScreenTab.AGENT_MIND -> "Agent Core"
+                                            ScreenTab.LOGS -> "History"
+                                            ScreenTab.SETTINGS -> "Settings"
+                                        }
+
+                                        NavigationBarItem(
+                                            selected = isSelected,
+                                            onClick = { currentTab = tab },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = if (isSelected) filledIcon else outlinedIcon,
+                                                    contentDescription = label
+                                                )
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onPrimaryContainer,
+                                                selectedTextColor = if (isHighContrast) Color.Yellow else MaterialTheme.colorScheme.primary,
+                                                unselectedIconColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                                unselectedTextColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                                indicatorColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primaryContainer
+                                            ),
+                                            modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                                        )
+                                    }
+                                }
+                            }
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
+                                Crossfade(
+                                    targetState = currentTab,
+                                    animationSpec = tween(durationMillis = 150),
                                     modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.HARDWARE -> HardwareScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.WIDGETS -> WidgetsScreen(
-                                    viewModel = viewModel,
-                                    onBack = { currentTab = ScreenTab.DASHBOARD },
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.AI_CHAT -> ChatScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.AGENT_MIND -> AgentCoreScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.LOGS -> LogScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                ScreenTab.SETTINGS -> SettingsScreen(
-                                    viewModel = viewModel,
-                                    modifier = Modifier.fillMaxSize()
-                                )
+                                ) { tab ->
+                                    when (tab) {
+                                        ScreenTab.DASHBOARD -> DashboardScreen(
+                                            viewModel = viewModel,
+                                            onNavigateToLogs = { currentTab = ScreenTab.LOGS },
+                                            onNavigateToBatteryHealth = { currentTab = ScreenTab.BATTERY_HEALTH },
+                                            onNavigateToDeepScan = { currentTab = ScreenTab.DEEP_SCAN },
+                                            onNavigateToAppHibernation = { currentTab = ScreenTab.APP_HIBERNATION },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.BATTERY_HEALTH -> BatteryHealthDashboardScreen(
+                                            viewModel = viewModel,
+                                            onBack = { currentTab = ScreenTab.DASHBOARD },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.DEEP_SCAN -> DeepScanScreen(
+                                            viewModel = viewModel,
+                                            onBack = { currentTab = ScreenTab.DASHBOARD },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.APP_HIBERNATION -> AppHibernationScreen(
+                                            viewModel = viewModel,
+                                            onBack = { currentTab = ScreenTab.DASHBOARD },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.HARDWARE -> HardwareScreen(
+                                            viewModel = viewModel,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.WIDGETS -> WidgetsScreen(
+                                            viewModel = viewModel,
+                                            onBack = { currentTab = ScreenTab.DASHBOARD },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.AI_CHAT -> ChatScreen(
+                                            viewModel = viewModel,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.AGENT_MIND -> AgentCoreScreen(
+                                            viewModel = viewModel,
+                                            cloudSyncViewModel = cloudSyncViewModel,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.LOGS -> LogScreen(
+                                            viewModel = viewModel,
+                                            cloudSyncViewModel = cloudSyncViewModel,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.SETTINGS -> SettingsScreen(
+                                            viewModel = viewModel,
+                                            cloudSyncViewModel = cloudSyncViewModel,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                }
 
-                if (isSentinelOpen) {
-                    SentinelDiagnosticModal(viewModel = viewModel)
+                        if (isSentinelOpen) {
+                            SentinelDiagnosticModal(viewModel = viewModel)
+                        }
+                    }
                 }
             }
         }
@@ -264,10 +348,10 @@ fun SentinelDiagnosticModal(viewModel: OptimiserViewModel) {
     val clipboardManager = LocalClipboardManager.current
 
     val models = listOf(
-        "gemini-3.5-flash",
-        "gemini-3.1-pro-preview",
-        "Qwen AI 1B (Local)",
-        "gpt-4o-mini"
+        FirebaseAiLogicEngine.PRIMARY_MODEL,
+        FirebaseAiLogicEngine.FALLBACK_MODEL,
+        "MobileActions-270M (Offline)",
+        FirebaseAiLogicEngine.ALT_FLASH_MODEL
     )
 
     var activeSubTab by remember { mutableStateOf(0) } // 0 = Diagnostic Shell, 1 = Sentinel Chat

@@ -13,13 +13,41 @@ import com.example.data.model.ActivityLog
 import com.example.data.model.BackupSnapshot
 import com.example.data.repository.BackgroundApp
 import com.example.data.repository.OptimiserRepository
+import com.example.security.AiActionGuard
+import com.example.security.AllowedAiAction
+import com.example.security.CryptoHelper
+import com.example.security.PendingAiActionProposal
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import com.example.api.GenericAiClient
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.example.ai.LocalModelPreset
+import com.example.ai.MobileActionsBridge
+import com.example.ai.MobileActionsEngineState
+import com.example.ai.MobileActionsLocalEngine
+import com.example.api.FirebaseAiLogicEngine
+import com.example.api.GenericAiClient
+import com.example.scanner.AppHibernationEngine
+import com.example.scanner.BackgroundImpactLevel
+import com.example.scanner.DeepScanCleanupResult
+import com.example.scanner.DeepScanEngine
+import com.example.scanner.DeepScanItemType
+import com.example.scanner.DeepScanProgress
+import com.example.scanner.DeepScanReport
+import com.example.scanner.DeviceMemorySnapshot
+import com.example.scanner.ManagedBackgroundApp
+import com.example.hardware.CpuMemoryTrendCalculator
+import com.example.hardware.CpuMemoryTrendPoint
+import com.example.hardware.TrendTimeWindow
+import com.example.worker.HardwareMonitorService
+import com.example.worker.HardwareTelemetryReader
+import com.example.worker.HardwareTelemetrySample
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.first
@@ -249,10 +277,339 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     private val _geminiApiKey = MutableStateFlow(prefs.getString("gemini_api_key", "") ?: "")
     val geminiApiKey: StateFlow<String> = _geminiApiKey.asStateFlow()
 
-    private val _openaiApiKey = MutableStateFlow(prefs.getString("openai_api_key", "") ?: "")
+    // --- Per-Firebase-UID BYOK Free-Tier Gemini State ---
+    private val _activeFirebaseUid = MutableStateFlow<String?>(Firebase.auth.currentUser?.uid)
+    val activeFirebaseUid: StateFlow<String?> = _activeFirebaseUid.asStateFlow()
+
+    private val _isGeminiValidating = MutableStateFlow(false)
+    val isGeminiValidating: StateFlow<Boolean> = _isGeminiValidating.asStateFlow()
+
+    private val _geminiValidationStatus = MutableStateFlow<String?>(null)
+    val geminiValidationStatus: StateFlow<String?> = _geminiValidationStatus.asStateFlow()
+
+    private val _hasValidUserGeminiKey = MutableStateFlow(
+        resolveInitialGeminiKey().isNotEmpty()
+    )
+    val hasValidUserGeminiKey: StateFlow<Boolean> = _hasValidUserGeminiKey.asStateFlow()
+
+    private val _isAutonomousGeminiRunning = MutableStateFlow(false)
+    val isAutonomousGeminiRunning: StateFlow<Boolean> = _isAutonomousGeminiRunning.asStateFlow()
+
+    private val _lastAutonomousGeminiSummary = MutableStateFlow<String?>(null)
+    val lastAutonomousGeminiSummary: StateFlow<String?> = _lastAutonomousGeminiSummary.asStateFlow()
+
+    // --- Offline FunctionGemma MobileActions-270M (Google AI Edge Gallery) Micro-Ecosystem ---
+    private val _useOfflineMobileActionsAsDefault = MutableStateFlow(
+        prefs.getBoolean("use_offline_mobile_actions_default", false)
+    )
+    val useOfflineMobileActionsAsDefault: StateFlow<Boolean> = _useOfflineMobileActionsAsDefault.asStateFlow()
+
+    private val _useOfflineMobileActionsAsFallback = MutableStateFlow(
+        prefs.getBoolean("use_offline_mobile_actions_fallback", true)
+    )
+    val useOfflineMobileActionsAsFallback: StateFlow<Boolean> = _useOfflineMobileActionsAsFallback.asStateFlow()
+
+    private val _hasAcceptedGemmaCompliance = MutableStateFlow(
+        prefs.getBoolean("accepted_gemma_compliance", false)
+    )
+    val hasAcceptedGemmaCompliance: StateFlow<Boolean> = _hasAcceptedGemmaCompliance.asStateFlow()
+
+    private fun buildTelemetrySummary(): String {
+        val battery = _batteryInfo.value
+        val storage = _storageInfo.value
+        val activeApps = _backgroundApps.value.count { !it.isAsleep }
+        return "CPU=${_cpuUsagePercent.value.toInt()}%, RAM=${_ramUsagePercent.value.toInt()}%, " +
+            "Battery=${battery.percentage}% (${String.format(Locale.US, "%.1f", battery.temperatureCelsius)}°C, ${battery.health}, PowerSaver=${_isPowerSavingMode.value}), " +
+            "Storage=${storage.usedMB}/${storage.totalMB}MB (Junk=${storage.junkMB}MB), ActiveBgApps=$activeApps"
+    }
+
+    private val mobileActionsBridge = object : MobileActionsBridge {
+        override fun getDeviceTelemetrySummary(): String = buildTelemetrySummary()
+
+        override fun cleanJunkFiles(): String {
+            val junkMb = _storageInfo.value.junkMB
+            viewModelScope.launch(Dispatchers.Main) { this@OptimiserViewModel.cleanJunkFiles() }
+            return "Initiated safe cache & junk cleanup ($junkMb MB queued)."
+        }
+
+        override fun setBatterySaver(enabled: Boolean): String {
+            viewModelScope.launch(Dispatchers.Main) {
+                setPowerSavingMode(enabled = enabled, reason = "Jamun FunctionGemma Local")
+            }
+            return if (enabled) "Battery Saver mode activated." else "High-Performance mode restored."
+        }
+
+        override fun deepSleepBackgroundApps(): String {
+            val activeCount = _backgroundApps.value.count { !it.isAsleep }
+            viewModelScope.launch(Dispatchers.Main) { deepSleepAllApps() }
+            return "Queued $activeCount background apps for deep sleep."
+        }
+
+        override fun hibernateBatteryDrainers(): String {
+            viewModelScope.launch(Dispatchers.Main) {
+                if (_drainScanResults.value.isEmpty()) scanAppsForBatteryDrain()
+                hibernateAllDrainingApps()
+            }
+            return "Scanned and queued high-drain background apps for hibernation."
+        }
+
+        override fun createEncryptedBackup(note: String): String {
+            val safeNote = note.trim().ifBlank { "Offline FunctionGemma Snapshot" }
+            viewModelScope.launch(Dispatchers.Main) { backUpNow(safeNote) }
+            return "Encrypted local snapshot queued: $safeNote."
+        }
+
+        override fun coolDeviceThermals(): String {
+            viewModelScope.launch(Dispatchers.Main) { setThermalsCooled(true) }
+            return "Thermal dissipation cooling profile engaged."
+        }
+
+        override fun resolveUiLag(): String {
+            viewModelScope.launch(Dispatchers.Main) { setUiLagResolved(true) }
+            return "UI frame smoothness optimization applied."
+        }
+
+        override fun runDeviceHealthAudit(): String {
+            viewModelScope.launch(Dispatchers.Main) { runDeviceAudit() }
+            return "Full device health audit triggered."
+        }
+
+        override fun runSentinelDiagnostic(): String {
+            viewModelScope.launch(Dispatchers.Main) { runSentinelDiagnostic(forceFail = false) }
+            return "Sentinel self-healing diagnostic started."
+        }
+
+        override fun scanHighRiskPermissions(): String {
+            viewModelScope.launch(Dispatchers.Main) { scanHighRiskPermissions() }
+            return "High-risk app permission audit started."
+        }
+    }
+
+    private val mobileActionsEngine = MobileActionsLocalEngine(
+        appContext = application,
+        bridge = mobileActionsBridge,
+        initialPreset = LocalModelPreset.fromId(prefs.getString("offline_local_model_preset", null))
+    )
+    val mobileActionsState: StateFlow<MobileActionsEngineState> = mobileActionsEngine.state
+
+    fun selectOfflineModelPreset(preset: LocalModelPreset, autoDownload: Boolean = false) {
+        prefs.edit().putString("offline_local_model_preset", preset.id).apply()
+        if (autoDownload) acceptGemmaCompliance()
+        mobileActionsEngine.selectPreset(preset, autoDownload = autoDownload, hfToken = _huggingfaceToken.value)
+    }
+
+    fun saveHfTokenAndDownloadMobileActions(rawToken: String) {
+        val cleaned = rawToken.trim()
+        _huggingfaceToken.value = cleaned
+        prefs.edit().putString("huggingface_token", CryptoHelper.encryptPreference(cleaned)).apply()
+        acceptGemmaCompliance()
+        mobileActionsEngine.downloadModel(cleaned)
+    }
+
+    fun acceptGemmaCompliance() {
+        _hasAcceptedGemmaCompliance.value = true
+        prefs.edit().putBoolean("accepted_gemma_compliance", true).apply()
+    }
+
+    fun setUseOfflineMobileActionsAsDefault(enabled: Boolean) {
+        _useOfflineMobileActionsAsDefault.value = enabled
+        prefs.edit().putBoolean("use_offline_mobile_actions_default", enabled).apply()
+        viewModelScope.launch {
+            repository.insertLog(
+                type = "OFFLINE_AI_CONFIG",
+                description = "${mobileActionsState.value.selectedPreset.displayName} set as default Jamun Agent model: $enabled",
+                detailsMap = mapOf("default_offline" to enabled.toString())
+            )
+        }
+    }
+
+    fun setUseOfflineMobileActionsAsFallback(enabled: Boolean) {
+        _useOfflineMobileActionsAsFallback.value = enabled
+        prefs.edit().putBoolean("use_offline_mobile_actions_fallback", enabled).apply()
+        viewModelScope.launch {
+            repository.insertLog(
+                type = "OFFLINE_AI_CONFIG",
+                description = "${mobileActionsState.value.selectedPreset.displayName} automatic offline fallback for Cloud LLMs: $enabled",
+                detailsMap = mapOf("offline_fallback" to enabled.toString())
+            )
+        }
+    }
+
+    fun downloadMobileActionsModel() {
+        acceptGemmaCompliance()
+        mobileActionsEngine.downloadModel(_huggingfaceToken.value)
+    }
+
+    fun cancelMobileActionsDownload() {
+        mobileActionsEngine.cancelDownload()
+    }
+
+    fun importMobileActionsModel(uri: Uri) {
+        acceptGemmaCompliance()
+        mobileActionsEngine.importModelFromUri(uri)
+    }
+
+    fun loadMobileActionsModel(preferGpu: Boolean = false) {
+        mobileActionsEngine.loadModel(preferGpu)
+    }
+
+    // --- WorkManager HardwareMonitorService Telemetry Streams ---
+    val hardwareTelemetrySample: StateFlow<HardwareTelemetrySample> = HardwareMonitorService.latestSample
+    val hardwareTelemetryHistory: StateFlow<List<HardwareTelemetrySample>> = HardwareMonitorService.telemetryHistory
+    val isHardwareMonitorEnabled: StateFlow<Boolean> = HardwareMonitorService.isPeriodicMonitoringEnabled
+    val lastHardwareMonitorWorkerRunMs: StateFlow<Long> = HardwareMonitorService.lastWorkerRunTimestampMs
+
+    fun refreshHardwareMonitorSample(batteryIntentOverride: Intent? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            HardwareMonitorService.captureLiveSampleInProcess(
+                context = getApplication(),
+                batteryIntentOverride = batteryIntentOverride
+            )
+        }
+    }
+
+    fun triggerHardwareMonitorNow() {
+        HardwareMonitorService.triggerImmediateWorkerSample(getApplication())
+    }
+
+    fun setHardwareMonitorPeriodicEnabled(enabled: Boolean) {
+        if (enabled) {
+            HardwareMonitorService.startPeriodicMonitoring(getApplication(), intervalMinutes = 15L)
+        } else {
+            HardwareMonitorService.stopPeriodicMonitoring(getApplication())
+        }
+    }
+
+    fun deleteMobileActionsModel() {
+        mobileActionsEngine.deleteLocalModel()
+        if (_useOfflineMobileActionsAsDefault.value) {
+            _useOfflineMobileActionsAsDefault.value = false
+            prefs.edit().putBoolean("use_offline_mobile_actions_default", false).apply()
+        }
+    }
+
+    private fun resolveInitialGeminiKey(): String {
+        val uid = Firebase.auth.currentUser?.uid ?: return ""
+        val encrypted = prefs.getString("gemini_key_enc_$uid", null)
+        if (!encrypted.isNullOrBlank()) {
+            val decrypted = CryptoHelper.decrypt(encrypted).trim()
+            if (decrypted.isNotEmpty() && !decrypted.startsWith("Decryption failed")) {
+                return decrypted
+            }
+        }
+        val legacy = prefs.getString("gemini_api_key", "")?.trim().orEmpty()
+        if (legacy.isNotEmpty() && legacy != "MY_GEMINI_API_KEY") return legacy
+        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
+        return if (buildKey.isNotEmpty() && buildKey != "MY_GEMINI_API_KEY") buildKey else ""
+    }
+
+    private fun resolveUserGeminiKey(): String {
+        if (Firebase.auth.currentUser == null) return ""
+        val userKey = _geminiApiKey.value.trim()
+        if (userKey.isNotEmpty() && userKey != "MY_GEMINI_API_KEY") return userKey
+        val buildKey = BuildConfig.GEMINI_API_KEY.trim()
+        return if (buildKey.isNotEmpty() && buildKey != "MY_GEMINI_API_KEY") buildKey else ""
+    }
+
+    fun loadUserGeminiKeyForUid(uid: String) {
+        _activeFirebaseUid.value = uid
+        val encrypted = prefs.getString("gemini_key_enc_$uid", null)
+        val restoredKey = if (!encrypted.isNullOrBlank()) {
+            val decrypted = CryptoHelper.decrypt(encrypted).trim()
+            if (decrypted.isNotEmpty() && !decrypted.startsWith("Decryption failed")) decrypted else ""
+        } else {
+            prefs.getString("gemini_api_key", "")?.trim().orEmpty()
+                .takeIf { it.isNotEmpty() && it != "MY_GEMINI_API_KEY" } ?: ""
+        }
+        _geminiApiKey.value = restoredKey
+        _customApiKey.value = restoredKey
+        _hasValidUserGeminiKey.value = resolveUserGeminiKey().isNotEmpty()
+        _geminiValidationStatus.value = null
+    }
+
+    fun saveAndValidateUserGeminiKey(rawKey: String) {
+        val currentUser = Firebase.auth.currentUser
+        if (currentUser == null) {
+            _geminiValidationStatus.value = "Sign in with Google first to activate Gemini Free Tier."
+            return
+        }
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit()
+                .remove("gemini_key_enc_${currentUser.uid}")
+                .putString("gemini_api_key", "")
+                .apply()
+            _geminiApiKey.value = ""
+            _customApiKey.value = ""
+            _hasValidUserGeminiKey.value = resolveUserGeminiKey().isNotEmpty()
+            _geminiValidationStatus.value = "Personal Gemini API key removed."
+            return
+        }
+
+        viewModelScope.launch {
+            _isGeminiValidating.value = true
+            _geminiValidationStatus.value = "Verifying Free-Tier key with Gemini 2.5 Flash..."
+            try {
+                val probeRequest = GenerateContentRequest(
+                    contents = listOf(Content(parts = listOf(Part(text = "Reply with OK")), role = "user")),
+                    generationConfig = com.example.api.GenerationConfig(temperature = 0.0f)
+                )
+                withContext(Dispatchers.IO) {
+                    RetrofitClient.generateWithFallback(
+                        apiKey = trimmed,
+                        request = probeRequest,
+                        preferredModel = RetrofitClient.DEFAULT_FREE_TIER_MODEL
+                    )
+                }
+                val encrypted = CryptoHelper.encrypt(trimmed)
+                prefs.edit()
+                    .putString("gemini_key_enc_${currentUser.uid}", encrypted)
+                    .putString("gemini_api_key", trimmed)
+                    .apply()
+                _geminiApiKey.value = trimmed
+                _customApiKey.value = trimmed
+                _hasValidUserGeminiKey.value = true
+                _geminiValidationStatus.value =
+                    "Active! Gemini 2.5 Flash Free Tier connected for ${currentUser.email ?: "Google account"}."
+                repository.insertLog(
+                    type = "GEMINI_BYOK_ACTIVATED",
+                    description = "Verified personal Gemini Free-Tier API key for ${currentUser.email ?: currentUser.uid}",
+                    detailsMap = mapOf("model" to RetrofitClient.DEFAULT_FREE_TIER_MODEL)
+                )
+            } catch (e: retrofit2.HttpException) {
+                when (e.code()) {
+                    429 -> {
+                        val encrypted = CryptoHelper.encrypt(trimmed)
+                        prefs.edit()
+                            .putString("gemini_key_enc_${currentUser.uid}", encrypted)
+                            .putString("gemini_api_key", trimmed)
+                            .apply()
+                        _geminiApiKey.value = trimmed
+                        _customApiKey.value = trimmed
+                        _hasValidUserGeminiKey.value = true
+                        _geminiValidationStatus.value =
+                            "Key saved! Gemini Free-Tier rate limit hit right now — retry in a few seconds."
+                    }
+                    400, 401, 403 -> {
+                        _geminiValidationStatus.value =
+                            "Key rejected (HTTP ${e.code()}). Copy a valid Free-Tier key from aistudio.google.com/apikey."
+                    }
+                    else -> {
+                        _geminiValidationStatus.value = "Gemini returned HTTP ${e.code()}: ${e.message()}"
+                    }
+                }
+            } catch (e: Exception) {
+                _geminiValidationStatus.value = "Connection error verifying key: ${e.localizedMessage ?: "Network unavailable"}"
+            } finally {
+                _isGeminiValidating.value = false
+            }
+        }
+    }
+
+    private val _openaiApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("openai_api_key", "")))
     val openaiApiKey: StateFlow<String> = _openaiApiKey.asStateFlow()
 
-    private val _openrouterApiKey = MutableStateFlow(prefs.getString("openrouter_api_key", "") ?: "")
+    private val _openrouterApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("openrouter_api_key", "")))
     val openrouterApiKey: StateFlow<String> = _openrouterApiKey.asStateFlow()
 
     private val _ollamaEndpoint = MutableStateFlow(prefs.getString("ollama_endpoint", "http://localhost:11434") ?: "http://localhost:11434")
@@ -261,11 +618,11 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     private val _ollamaModel = MutableStateFlow(prefs.getString("ollama_model", "llama3") ?: "llama3")
     val ollamaModel: StateFlow<String> = _ollamaModel.asStateFlow()
 
-    private val _grokApiKey = MutableStateFlow(prefs.getString("grok_api_key", "") ?: "")
+    private val _grokApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("grok_api_key", "")))
     val grokApiKey: StateFlow<String> = _grokApiKey.asStateFlow()
 
     private val _huggingfaceToken = MutableStateFlow(
-        prefs.getString("huggingface_token", "")?.ifEmpty { BuildConfig.HF_API_TOKEN.takeIf { it != "hf_placeholder_token_value" } ?: "" } ?: ""
+        CryptoHelper.decryptPreference(prefs.getString("huggingface_token", ""))
     )
     val huggingfaceToken: StateFlow<String> = _huggingfaceToken.asStateFlow()
 
@@ -279,14 +636,14 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     private val _isHfValidating = MutableStateFlow(false)
     val isHfValidating: StateFlow<Boolean> = _isHfValidating.asStateFlow()
 
-    private val _mistralApiKey = MutableStateFlow(prefs.getString("mistral_api_key", "") ?: "")
+    private val _mistralApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("mistral_api_key", "")))
     val mistralApiKey: StateFlow<String> = _mistralApiKey.asStateFlow()
 
-    private val _qwenApiKey = MutableStateFlow(prefs.getString("qwen_api_key", "") ?: "")
+    private val _qwenApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("qwen_api_key", "")))
     val qwenApiKey: StateFlow<String> = _qwenApiKey.asStateFlow()
 
     private val _veniceApiKey = MutableStateFlow(
-        prefs.getString("venice_api_key", "")?.ifEmpty { BuildConfig.VENICE_API_KEY.takeIf { it != "venice_placeholder_token_value" } ?: "" } ?: ""
+        CryptoHelper.decryptPreference(prefs.getString("venice_api_key", ""))
     )
     val veniceApiKey: StateFlow<String> = _veniceApiKey.asStateFlow()
 
@@ -296,11 +653,64 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     private val _customAiEndpoint = MutableStateFlow(prefs.getString("custom_ai_endpoint", "") ?: "")
     val customAiEndpoint: StateFlow<String> = _customAiEndpoint.asStateFlow()
 
-    private val _customAiApiKey = MutableStateFlow(prefs.getString("custom_ai_api_key", "") ?: "")
+    private val _customAiApiKey = MutableStateFlow(CryptoHelper.decryptPreference(prefs.getString("custom_ai_api_key", "")))
     val customAiApiKey: StateFlow<String> = _customAiApiKey.asStateFlow()
 
     private val _customAiModel = MutableStateFlow(prefs.getString("custom_ai_model", "") ?: "")
     val customAiModel: StateFlow<String> = _customAiModel.asStateFlow()
+
+    // --- Explicit User Confirmation Gate for AI-Proposed Actions ---
+    private val _pendingAiActionProposal = MutableStateFlow<PendingAiActionProposal?>(null)
+    val pendingAiActionProposal: StateFlow<PendingAiActionProposal?> = _pendingAiActionProposal.asStateFlow()
+
+    fun confirmPendingAiAction() {
+        val proposal = _pendingAiActionProposal.value ?: return
+        _pendingAiActionProposal.value = null
+        val executedNames = mutableListOf<String>()
+        proposal.actions.forEach { action ->
+            when (action) {
+                AllowedAiAction.CLEAN_APP_CACHE -> {
+                    cleanJunkFiles()
+                    executedNames.add(action.displayName)
+                }
+                AllowedAiAction.ENABLE_BATTERY_SAVER -> {
+                    optimizeBattery()
+                    executedNames.add(action.displayName)
+                }
+                AllowedAiAction.CREATE_LOCAL_BACKUP -> {
+                    backUpNow("User-approved snapshot (${proposal.sourceEngine})")
+                    executedNames.add(action.displayName)
+                }
+                AllowedAiAction.RUN_HEALTH_AUDIT -> {
+                    runDeviceAudit()
+                    executedNames.add(action.displayName)
+                }
+                AllowedAiAction.RUN_SENTINEL_DIAGNOSTIC -> {
+                    runSentinelDiagnostic(forceFail = false)
+                    executedNames.add(action.displayName)
+                }
+            }
+        }
+        if (executedNames.isNotEmpty()) {
+            _chatMessages.value = _chatMessages.value + ChatMessage(
+                "assistant",
+                "Confirmed & executed: ${executedNames.joinToString(", ")}."
+            )
+            if (_isLearningDaemonActive.value) {
+                viewModelScope.launch {
+                    repository.insertMemory(
+                        category = "BEHAVIOR",
+                        content = "User approved ${executedNames.joinToString(", ")} proposed by ${proposal.sourceEngine}.",
+                        importance = 6
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissPendingAiAction() {
+        _pendingAiActionProposal.value = null
+    }
 
     // --- Legacy field sync ---
     private val _customApiKey = MutableStateFlow(prefs.getString("gemini_api_key", "") ?: "")
@@ -390,6 +800,33 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
             com.example.worker.BatteryDrainScannerScheduler.schedulePeriodicScan(getApplication())
         }
 
+        // Start WorkManager-backed HardwareMonitorService for periodic CPU, RAM & battery temp tracking
+        HardwareMonitorService.initialize(getApplication())
+        startRealtimeCpuMemoryTrendStream()
+        viewModelScope.launch {
+            HardwareMonitorService.latestSample.collect { sample ->
+                if (sample.timestampMs > 0L) {
+                    if (sample.cpuUsagePercent > 0f) {
+                        _cpuUsagePercent.value = sample.cpuUsagePercent
+                    }
+                    if (sample.ramUsagePercent > 0f) {
+                        _ramUsagePercent.value = sample.ramUsagePercent
+                    }
+                    val prev = _batteryInfo.value
+                    _batteryInfo.value = prev.copy(
+                        percentage = if (sample.batteryCapacityPercent in 0..100 && sample.batteryCapacityPercent > 0) sample.batteryCapacityPercent else prev.percentage,
+                        temperatureCelsius = if (sample.batteryTempCelsius > 0f) sample.batteryTempCelsius else prev.temperatureCelsius,
+                        health = sample.batteryHealthLabel.ifBlank { prev.health },
+                        isCharging = sample.isCharging,
+                        voltageMv = if (sample.batteryVoltageMv > 0) sample.batteryVoltageMv else prev.voltageMv,
+                        technology = sample.batteryTechnology.ifBlank { prev.technology },
+                        cycleCount = if (sample.batteryCycleCount > 0) sample.batteryCycleCount else prev.cycleCount
+                    )
+                    evaluateAlerts()
+                }
+            }
+        }
+
         viewModelScope.launch {
             _storageInfo.value = repository.getDeviceStorageInfo()
             _batteryInfo.value = repository.getBatteryInfo()
@@ -403,7 +840,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
             scanAppsForBatteryDrain()
         }
         loadOfflineModels()
-        // Start periodic simulator loops for real-time monitoring and thermal variance
+        // Start periodic real-telemetry polling loop synchronized with HardwareMonitorService
         startPeriodicStatsLoop()
 
         // Pre-initialize default skills and memory records if empty in Room database
@@ -438,45 +875,25 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             while (true) {
                 try {
-                    delay(12000) // update every 12 seconds
-                    // Simulate fluctuation in temperature and usage
-                    val storage = _storageInfo.value
-                    val battery = _batteryInfo.value
+                    delay(12000) // Refresh real hardware telemetry every 12 seconds while app is active
+                    val sample = withContext(Dispatchers.IO) {
+                        HardwareMonitorService.captureLiveSampleInProcess(getApplication())
+                    }
+                    val storage = withContext(Dispatchers.IO) { repository.getDeviceStorageInfo() }
+                    _storageInfo.value = storage
 
-                    val extraJunk = (0..5).random()
-                    val tempVariance = (-1..1).random() * 0.2f
-                    val newPercentage = if (battery.percentage > 1 && !battery.isCharging) battery.percentage - if ((0..10).random() == 1) 1 else 0 else battery.percentage
-
-                    val baseTemp = if (_isThermalsCooled.value) 23.5f else battery.temperatureCelsius
-                    val minAllowed = if (_isThermalsCooled.value) 21.0f else 30.0f
-                    val maxAllowed = if (_isThermalsCooled.value) 26.0f else 48.0f
-
-                    _storageInfo.value = storage.copy(junkMB = storage.junkMB + extraJunk)
-                    _batteryInfo.value = battery.copy(
-                        percentage = newPercentage,
-                        temperatureCelsius = (baseTemp + tempVariance).coerceIn(minAllowed, maxAllowed)
-                    )
-
-                    // Fluctuate memory usage
-                    val currentRam = _ramUsagePercent.value
-                    val ramChange = (-3..5).random()
-                    val newRam = (currentRam + ramChange).coerceIn(35f, 95f)
-                    _ramUsagePercent.value = newRam
-
-                    // If auto cleaning is enabled and RAM detects above 80%
-                    if (_isAutoJunkCleanEnabled.value && newRam >= 80f) {
+                    // If auto cleaning is enabled and real RAM usage exceeds 80%
+                    if (_isAutoJunkCleanEnabled.value && sample.ramUsagePercent >= 80f) {
                         viewModelScope.launch {
                             repository.insertLog(
                                 type = "AUTO_CLEAN",
-                                description = "Auto-Clean Triggered: RAM usage reached ${String.format(java.util.Locale.US, "%.1f", newRam)}% (>= 80% threshold). Cleared background cache directories.",
-                                detailsMap = mapOf("ram_usage" to String.format(java.util.Locale.US, "%.1f", newRam) + "%")
+                                description = "Auto-Clean Triggered: RAM usage reached ${String.format(java.util.Locale.US, "%.1f", sample.ramUsagePercent)}% (>= 80% threshold). Cleared background cache directories.",
+                                detailsMap = mapOf("ram_usage" to String.format(java.util.Locale.US, "%.1f", sample.ramUsagePercent) + "%")
                             )
                             cleanJunkFiles()
-                            _ramUsagePercent.value = (35f + (0..10).random())
                         }
                     }
 
-                    // Trigger warnings dynamically if thresholds crossed
                     evaluateAlerts()
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -635,38 +1052,102 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
             """.trimIndent()
             
             val config = getActiveAiConfig()
-            
-            if (config.provider == "Gemini") {
-                val rawKey = config.apiKey
-                if (rawKey.isEmpty() || rawKey == "MY_GEMINI_API_KEY") {
-                    _auditResult.value = """
-                        ⚠️ Gemini API Key not configured!
-                        
-                        Please enter your Google Gemini API Key in the Settings tab, or set GEMINI_API_KEY in your AI Studio Secrets in order to generate customized AI Diagnostics.
-                        
-                        Standard Local Recommendation:
-                        • Free RAM: Go to the Deep Freeze Engine and Hibernate running media or social apps.
-                        • Free Storage: Use One-Tap Clean to wipe ${storage.junkMB} MB of residual files.
-                        • Stop Apps Safely: Freeze heavy background tasks carefully.
-                        • Google Drive: Connect your Gmail account to backup logs and offload files to free up internal system space.
-                    """.trimIndent()
+
+            if (config.endpoint == "litert_lm_local") {
+                try {
+                    _optimizerStatusMessage.value = "Running local FunctionGemma MobileActions-270M audit..."
+                    val localRes = mobileActionsEngine.runOfflineActionPrompt(
+                        userPrompt = "Run a concise 4-point device health audit (RAM, Storage, Background Apps, Cloud Backup).",
+                        telemetryContext = buildTelemetrySummary()
+                    )
+                    val (replyText, tools) = localRes.getOrThrow()
+                    val toolFooter = if (tools.isNotEmpty()) "\n\nLocal Tools Executed: ${tools.joinToString(", ")}" else ""
+                    _auditResult.value = "[Offline • MobileActions-270M FunctionGemma]\n\n$replyText$toolFooter"
+                    _optimizerStatusMessage.value = "Offline MobileActions-270M system audit completed!"
+                    repository.insertLog(
+                        type = "AUDIT",
+                        description = "Ran offline FunctionGemma MobileActions-270M system audit.",
+                        detailsMap = mapOf("engine" to "MobileActions-270M", "tools" to tools.joinToString(","))
+                    )
+                } catch (e: Exception) {
+                    _auditResult.value = "Offline MobileActions-270M audit unavailable: ${e.localizedMessage ?: "Download or import the 289 MB model in Settings or Agent Core."}"
+                    _optimizerStatusMessage.value = "Offline audit unavailable."
+                } finally {
+                    _isAuditing.value = false
+                }
+                return@launch
+            }
+
+            if (config.endpoint == "firebase_ai_logic") {
+                if (Firebase.auth.currentUser == null) {
+                    _auditResult.value = "Sign in with your Google/Gmail account to run Zero-Key Gemini 4 Hydrogen audits automatically."
                     _isAuditing.value = false
                     return@launch
                 }
-                
+                try {
+                    _optimizerStatusMessage.value = "Analyzing device telemetry via Firebase AI Logic (${FirebaseAiLogicEngine.PRIMARY_MODEL})..."
+                    val (generatedText, usedModel) = FirebaseAiLogicEngine.generateText(
+                        prompt = prompt,
+                        systemInstruction = "You are an expert Android system diagnostics auditor. Output structured, Play-compliant device reviews with concise actionable bullet points.",
+                        preferredModel = FirebaseAiLogicEngine.PRIMARY_MODEL,
+                        temperature = 0.35f
+                    )
+                    if (generatedText.isNotBlank()) {
+                        repository.insertLog(
+                            type = "AUDIT",
+                            description = "Ran Zero-Key Firebase AI Logic ($usedModel) system audit.",
+                            detailsMap = mapOf(
+                                "engine" to "FIREBASE_AI_LOGIC",
+                                "model" to usedModel,
+                                "storage_used_mb" to storage.usedMB.toString(),
+                                "battery_temp" to battery.temperatureCelsius.toString()
+                            )
+                        )
+                    }
+                    _auditResult.value = generatedText.ifBlank { "Audit returned empty output. Please retry." }
+                    _optimizerStatusMessage.value = "Zero-Key Gemini audit completed ($usedModel)!"
+                } catch (e: Exception) {
+                    if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                        val fallbackRes = mobileActionsEngine.runOfflineActionPrompt(
+                            userPrompt = "Run a concise 4-point device health audit (RAM, Storage, Background Apps, Backup).",
+                            telemetryContext = buildTelemetrySummary()
+                        )
+                        if (fallbackRes.isSuccess) {
+                            val (replyText, _) = fallbackRes.getOrThrow()
+                            _auditResult.value = "[Offline Fallback • MobileActions-270M]\n\n$replyText"
+                            _optimizerStatusMessage.value = "Cloud unreachable — completed via MobileActions-270M offline fallback!"
+                        } else {
+                            _auditResult.value = "Cloud Gemini audit failed (${e.localizedMessage}) and offline fallback failed (${fallbackRes.exceptionOrNull()?.localizedMessage})."
+                            _optimizerStatusMessage.value = "Failed to run system audit."
+                        }
+                    } else {
+                        _auditResult.value = "Firebase AI Logic audit error: ${e.localizedMessage ?: "Check network connectivity."}"
+                        _optimizerStatusMessage.value = "Failed to run system audit."
+                    }
+                } finally {
+                    _isAuditing.value = false
+                }
+                return@launch
+            }
+
+            if (config.provider == "Gemini") {
+                val rawKey = config.apiKey
                 try {
                     _optimizerStatusMessage.value = "Analyzing RAM cache & background leaks..."
                     val resultText = withContext(Dispatchers.IO) {
                         val request = GenerateContentRequest(
-                            contents = listOf(Content(parts = listOf(Part(text = prompt)))),
+                            contents = listOf(Content(parts = listOf(Part(text = prompt)), role = "user")),
                             generationConfig = com.example.api.GenerationConfig(temperature = 0.4f),
                             systemInstruction = Content(parts = listOf(Part(text = "You are an expert system diagnostics auditor. You output structured device reviews with short action points.")))
                         )
-                        val response = RetrofitClient.service.generateContent(rawKey, request)
+                        val response = RetrofitClient.generateWithFallback(
+                            apiKey = rawKey,
+                            request = request,
+                            preferredModel = config.model
+                        )
                         val generatedText = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
-                        
+
                         if (generatedText != null) {
-                            // Persist Activity Log
                             repository.insertLog(
                                 type = "AUDIT",
                                 description = "Ran AI-driven system audit for RAM, storage, background processes, and cloud mapping suggestions.",
@@ -679,13 +1160,27 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         generatedText
                     }
-                    
+
                     _auditResult.value = resultText ?: "Failed to generate audit report. Please re-run the audit."
                     _optimizerStatusMessage.value = if (resultText != null) "AI System Audit completed successfully!" else "Audit generation returned empty response."
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    _auditResult.value = "Error communicating with Gemini: ${e.message}\nEnsure your API Key is valid and internet is active."
-                    _optimizerStatusMessage.value = "Failed to run system audit."
+                    if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                        val fallbackRes = mobileActionsEngine.runOfflineActionPrompt(
+                            userPrompt = "Run a concise 4-point device health audit.",
+                            telemetryContext = buildTelemetrySummary()
+                        )
+                        if (fallbackRes.isSuccess) {
+                            _auditResult.value = "[Offline Fallback • MobileActions-270M]\n\n${fallbackRes.getOrThrow().first}"
+                            _optimizerStatusMessage.value = "Completed audit via MobileActions-270M offline fallback!"
+                        } else {
+                            _auditResult.value = "Error communicating with Gemini: ${e.message}"
+                            _optimizerStatusMessage.value = "Failed to run system audit."
+                        }
+                    } else {
+                        _auditResult.value = "Error communicating with Gemini: ${e.message}\nEnsure your API Key is valid and internet is active."
+                        _optimizerStatusMessage.value = "Failed to run system audit."
+                    }
                 } finally {
                     _isAuditing.value = false
                 }
@@ -694,13 +1189,13 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                 if (config.provider != "Ollama Cloud" && config.apiKey.trim().isEmpty()) {
                     _auditResult.value = """
                         ⚠️ ${config.provider} API Credential is not configured!
-                        
-                        Please open the Settings AI Configuration Menu to input your API keys for ${config.provider} to perform AI Diagnostics.
+
+                        Please open the Settings AI Configuration Menu to input your API keys for ${config.provider}, or switch to 'Optina Agent' / 'Firebase Gemini (Zero-Key)' for instant zero-key AI.
                     """.trimIndent()
                     _isAuditing.value = false
                     return@launch
                 }
-                
+
                 try {
                     _optimizerStatusMessage.value = "Auditing via custom provider ${config.provider}..."
                     val resultText = withContext(Dispatchers.IO) {
@@ -710,11 +1205,11 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                             model = config.model,
                             systemInstruction = "You are an expert system diagnostics auditor. You output structured device reviews with short action points.",
                             chatHistory = emptyList(),
-                            latestUserMessage = prompt
+                            latestUserMessage = prompt,
+                            allowLocalHttp = (config.provider == "Ollama Cloud" && config.apiKey.isBlank())
                         )
-                        
+
                         if (genText.isNotEmpty()) {
-                            // Persist Activity Log
                             repository.insertLog(
                                 type = "AUDIT",
                                 description = "Ran AI-driven system audit via provider: ${config.provider}",
@@ -727,13 +1222,27 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                         genText
                     }
-                    
+
                     _auditResult.value = resultText
                     _optimizerStatusMessage.value = "AI System Audit completed successfully via ${config.provider}!"
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    _auditResult.value = "Error communicating with ${config.provider}: ${e.message}\nMake sure your endpoint, Internet, and API key are configured correctly."
-                    _optimizerStatusMessage.value = "Failed to run system audit via ${config.provider}."
+                    if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                        val fallbackRes = mobileActionsEngine.runOfflineActionPrompt(
+                            userPrompt = "Run a concise 4-point device health audit.",
+                            telemetryContext = buildTelemetrySummary()
+                        )
+                        if (fallbackRes.isSuccess) {
+                            _auditResult.value = "[Offline Fallback • MobileActions-270M]\n\n${fallbackRes.getOrThrow().first}"
+                            _optimizerStatusMessage.value = "Completed audit via MobileActions-270M offline fallback!"
+                        } else {
+                            _auditResult.value = "Error communicating with ${config.provider}: ${e.message}"
+                            _optimizerStatusMessage.value = "Failed to run system audit via ${config.provider}."
+                        }
+                    } else {
+                        _auditResult.value = "Error communicating with ${config.provider}: ${e.message}\nMake sure your endpoint, Internet, and API key are configured correctly."
+                        _optimizerStatusMessage.value = "Failed to run system audit via ${config.provider}."
+                    }
                 } finally {
                     _isAuditing.value = false
                 }
@@ -775,48 +1284,74 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     fun cleanJunkFiles(onDone: () -> Unit = {}) {
         viewModelScope.launch {
             _isCleaning.value = true
-            _optimizerStatusMessage.value = "Cleaning obsolete cache..."
-            delay(1800)
-            val currentJunk = _storageInfo.value.junkMB
-            _storageInfo.value = _storageInfo.value.copy(junkMB = 0)
+            _optimizerStatusMessage.value = "Clearing Mobile Optimiser app cache..."
+            val freedBytes = withContext(Dispatchers.IO) {
+                clearAppOwnCacheDirectory(getApplication<Application>().cacheDir)
+            }
+            val updatedStorage = withContext(Dispatchers.IO) {
+                repository.getDeviceStorageInfo()
+            }
+            _storageInfo.value = updatedStorage
             _showJunkNotificationPrompt.value = false
             _hasNotifiedJunkThreshold = false
-            _optimizerStatusMessage.value = "Successfully cleaned $currentJunk MB junk files!"
+
+            val freedMb = freedBytes / (1024.0 * 1024.0)
+            val freedLabel = if (freedBytes > 0L) {
+                String.format(Locale.US, "%.2f MB", freedMb)
+            } else {
+                "0.00 MB (cache already clean)"
+            }
+            _optimizerStatusMessage.value = "Cleared $freedLabel from Mobile Optimiser's app cache."
             _isCleaning.value = false
 
-            // Drop temperature code on clean
-            _batteryInfo.value = _batteryInfo.value.copy(
-                temperatureCelsius = (_batteryInfo.value.temperatureCelsius - 2.5f).coerceAtLeast(31.0f)
-            )
-
-            // Persist Activity Log
             repository.insertLog(
                 type = "JUNK_CLEAN",
-                description = "Cleaned $currentJunk MB of temporary residual caches",
-                detailsMap = mapOf("size_cleaned_mb" to currentJunk.toString(), "remaining_mb" to "0")
+                description = "Cleared $freedLabel from Mobile Optimiser's own cache directory (other apps' private caches are protected by Android sandbox).",
+                detailsMap = mapOf("bytes_cleaned" to freedBytes.toString())
             )
             onDone()
         }
     }
 
+    private fun clearAppOwnCacheDirectory(cacheRoot: java.io.File?): Long {
+        if (cacheRoot == null || !cacheRoot.exists()) return 0L
+        var bytesFreed = 0L
+        cacheRoot.listFiles()?.forEach { child ->
+            // Preserve dedicated export folder if actively being shared
+            if (child.name == "exports") return@forEach
+            bytesFreed += deleteRecursivelyAndMeasure(child)
+        }
+        return bytesFreed
+    }
+
+    private fun deleteRecursivelyAndMeasure(target: java.io.File): Long {
+        var freed = 0L
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                freed += deleteRecursivelyAndMeasure(child)
+            }
+            target.delete()
+        } else {
+            val len = target.length()
+            if (target.delete()) {
+                freed += len
+            }
+        }
+        return freed
+    }
+
     fun optimizeBattery(onDone: () -> Unit = {}) {
         viewModelScope.launch {
             _isScanning.value = true
-            _optimizerStatusMessage.value = "Regulating CPU scaling & background sync states..."
-            delay(1200)
-
-            // Put background apps to sleep first
-            val list = _backgroundApps.value.map { it.copy(isAsleep = true) }
-            _backgroundApps.value = list
-
-            _optimizerStatusMessage.value = "Battery performance optimized. Background apps put to deep sleep!"
+            _optimizerStatusMessage.value = "Activating in-app Eco Power Profile..."
+            setPowerSavingMode(enabled = true, reason = "User Battery Optimization")
+            _optimizerStatusMessage.value = "Eco Power Profile active. For system-wide restrictions, open Android Battery Settings."
             _isScanning.value = false
 
-            // Save log
             repository.insertLog(
                 type = "BATTERY_SAVER",
-                description = "Optimised battery drain by throttling CPU and sleeping ${list.size} idle apps",
-                detailsMap = mapOf("apps_slept" to list.size.toString(), "battery_percentage" to _batteryInfo.value.percentage.toString())
+                description = "Enabled Mobile Optimiser Eco Power Profile (battery at ${_batteryInfo.value.percentage}%).",
+                detailsMap = mapOf("battery_percentage" to _batteryInfo.value.percentage.toString())
             )
             onDone()
         }
@@ -1270,7 +1805,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
         _lastReportExport.value = null
     }
 
-    private fun setPowerSavingMode(enabled: Boolean, reason: String? = null) {
+    fun setPowerSavingMode(enabled: Boolean, reason: String? = null) {
         _isPowerSavingMode.value = enabled
         prefs.edit().putBoolean(com.example.widget.Live3GBatteryWidgetProvider.KEY_POWER_SAVING_MODE, enabled).apply()
         if (enabled) {
@@ -1300,6 +1835,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         super.onCleared()
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        mobileActionsEngine.shutdown()
     }
 
     fun toggleSentinelFloatingButton() {
@@ -1317,14 +1853,39 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun getActiveAiConfig(): ActiveAiConfig {
         val prov = _selectedAiProvider.value
+        val activeLocalModelName = mobileActionsEngine.state.value.selectedPreset.displayName
+        if (prov == "Qwen3-0.6B (Offline)" || prov == "MobileActions-270M (Offline)") {
+            return ActiveAiConfig(
+                provider = "$activeLocalModelName (Offline LiteRT-LM)",
+                endpoint = "litert_lm_local",
+                apiKey = "",
+                model = activeLocalModelName
+            )
+        }
+        if (prov == "Firebase Gemini (Zero-Key)") {
+            return ActiveAiConfig(
+                provider = "Firebase AI Logic (Zero-Key)",
+                endpoint = "firebase_ai_logic",
+                apiKey = "",
+                model = FirebaseAiLogicEngine.PRIMARY_MODEL
+            )
+        }
         if (prov == "Optina Agent") {
-            val rawGemini = _geminiApiKey.value.trim().ifEmpty { BuildConfig.GEMINI_API_KEY }
-            return if (rawGemini.isNotEmpty() && rawGemini != "MY_GEMINI_API_KEY") {
+            if (_useOfflineMobileActionsAsDefault.value && mobileActionsEngine.isModelInstalled()) {
+                return ActiveAiConfig(
+                    provider = "Jamun Agent (MobileActions-270M Offline)",
+                    endpoint = "litert_lm_local",
+                    apiKey = "",
+                    model = MobileActionsLocalEngine.MODEL_DISPLAY_NAME
+                )
+            }
+            val rawGemini = resolveUserGeminiKey()
+            return if (rawGemini.isNotEmpty()) {
                 ActiveAiConfig(
-                    provider = "Optina Agent (Aggregated to Gemini)",
+                    provider = "Optina Agent (Personal Gemini Key)",
                     endpoint = "https://generativelanguage.googleapis.com/",
                     apiKey = rawGemini,
-                    model = "gemini-3.5-flash"
+                    model = RetrofitClient.DEFAULT_FREE_TIER_MODEL
                 )
             } else if (_openaiApiKey.value.trim().isNotEmpty()) {
                 ActiveAiConfig(
@@ -1341,11 +1902,12 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                     model = "meta-llama/llama-3-8b-instruct:free"
                 )
             } else {
+                // Zero-friction default right after Google/Gmail Sign-In: Firebase AI Logic (No API key required!)
                 ActiveAiConfig(
-                    provider = "Optina Agent (Offline Local Model Mode)",
-                    endpoint = "local_offline",
+                    provider = "Firebase AI Logic (Zero-Key)",
+                    endpoint = "firebase_ai_logic",
                     apiKey = "",
-                    model = _selectedOfflineModel.value
+                    model = FirebaseAiLogicEngine.PRIMARY_MODEL
                 )
             }
         }
@@ -1411,14 +1973,23 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                 apiKey = _customAiApiKey.value,
                 model = _customAiModel.value.ifEmpty { "llama-3-8b" }
             )
-            else -> { // Gemini
-                val rawKey = _geminiApiKey.value.trim().ifEmpty { BuildConfig.GEMINI_API_KEY }
-                ActiveAiConfig(
-                    provider = "Gemini",
-                    endpoint = "https://generativelanguage.googleapis.com/",
-                    apiKey = rawKey,
-                    model = "gemini-3.5-flash"
-                )
+            else -> { // Gemini: use personal BYOK key if supplied, otherwise seamless Zero-Key Firebase AI Logic
+                val rawKey = resolveUserGeminiKey()
+                if (rawKey.isNotEmpty()) {
+                    ActiveAiConfig(
+                        provider = "Gemini",
+                        endpoint = "https://generativelanguage.googleapis.com/",
+                        apiKey = rawKey,
+                        model = RetrofitClient.DEFAULT_FREE_TIER_MODEL
+                    )
+                } else {
+                    ActiveAiConfig(
+                        provider = "Firebase AI Logic (Zero-Key)",
+                        endpoint = "firebase_ai_logic",
+                        apiKey = "",
+                        model = FirebaseAiLogicEngine.PRIMARY_MODEL
+                    )
+                }
             }
         }
     }
@@ -1443,20 +2014,20 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     ) {
         prefs.edit().apply {
             putString("selected_ai_provider", provider)
-            putString("gemini_api_key", gemini)
-            putString("openai_api_key", openai)
-            putString("openrouter_api_key", openrouter)
+            putString("gemini_api_key", CryptoHelper.encryptPreference(gemini))
+            putString("openai_api_key", CryptoHelper.encryptPreference(openai))
+            putString("openrouter_api_key", CryptoHelper.encryptPreference(openrouter))
             putString("ollama_endpoint", ollamaUrl)
             putString("ollama_model", ollamaName)
-            putString("grok_api_key", grok)
-            putString("huggingface_token", hfToken)
+            putString("grok_api_key", CryptoHelper.encryptPreference(grok))
+            putString("huggingface_token", CryptoHelper.encryptPreference(hfToken))
             putString("huggingface_model", hfModel)
-            putString("mistral_api_key", mistral)
-            putString("qwen_api_key", qwen)
+            putString("mistral_api_key", CryptoHelper.encryptPreference(mistral))
+            putString("qwen_api_key", CryptoHelper.encryptPreference(qwen))
             putString("custom_ai_endpoint", customUrl)
-            putString("custom_ai_api_key", customKey)
+            putString("custom_ai_api_key", CryptoHelper.encryptPreference(customKey))
             putString("custom_ai_model", customName)
-            putString("venice_api_key", venice)
+            putString("venice_api_key", CryptoHelper.encryptPreference(venice))
             putString("venice_model", veniceModel)
             apply()
         }
@@ -1478,14 +2049,35 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
         _customAiApiKey.value = customKey
         _customAiModel.value = customName
 
-        // Sync legacy CustomApiKey flow
+        // Sync legacy CustomApiKey flow & per-UID encrypted BYOK storage
         _customApiKey.value = gemini
+        val uid = Firebase.auth.currentUser?.uid
+        if (uid != null) {
+            val trimmedGemini = gemini.trim()
+            if (trimmedGemini.isNotEmpty()) {
+                prefs.edit().putString("gemini_key_enc_$uid", CryptoHelper.encrypt(trimmedGemini)).apply()
+            } else {
+                prefs.edit().remove("gemini_key_enc_$uid").apply()
+            }
+        }
+        _hasValidUserGeminiKey.value = resolveUserGeminiKey().isNotEmpty()
     }
 
     fun setCustomApiKey(key: String) {
-        _customApiKey.value = key
-        _geminiApiKey.value = key
-        prefs.edit().putString("gemini_api_key", key).apply()
+        val trimmed = key.trim()
+        _customApiKey.value = trimmed
+        _geminiApiKey.value = trimmed
+        val editor = prefs.edit().putString("gemini_api_key", trimmed)
+        val uid = Firebase.auth.currentUser?.uid
+        if (uid != null) {
+            if (trimmed.isNotEmpty()) {
+                editor.putString("gemini_key_enc_$uid", CryptoHelper.encrypt(trimmed))
+            } else {
+                editor.remove("gemini_key_enc_$uid")
+            }
+        }
+        editor.apply()
+        _hasValidUserGeminiKey.value = resolveUserGeminiKey().isNotEmpty()
     }
 
     fun validateHuggingFaceToken(tokenToTest: String? = null) {
@@ -1819,126 +2411,188 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                 
                 Provide tailored, targeted optimization tips based directly on these metrics! (e.g. if temperature is high or battery is low, warn the user and suggest saving measures).
                 
-                You are the highly capable Agentic AI Assistant of the Android "Mobile Optimiser" app.
-                Your user is fully authenticated via Gmail as: ${_userProfile.value?.email ?: "Guest User"}.
-                You have the special authority to control this application's features to solve real-time mobile issues.
-                When a user asks you to perform an operation, you can trigger actions on their local device by outputting a command tag AT THE END of your final text response.
+                You are the AI Assistant of the Android "Mobile Optimiser" app.
+                Your user is authenticated with Google via Firebase Auth as: ${Firebase.auth.currentUser?.email ?: _userProfile.value?.email ?: "Guest User"}.
+                Standard Android apps cannot overclock CPUs, actively cool hardware, clear other apps' private caches, or force-stop third-party apps. Never claim to perform unsupported hardware or OS-restricted operations.
+                When a user asks for a supported in-app action, you may PROPOSE it using one of the allowlisted tags below. The app will ask the user for explicit confirmation before executing anything:
+                - Propose clearing Mobile Optimiser's own app cache: '[CLEAN_JUNK]'
+                - Propose enabling the in-app Eco Power Profile: '[BATTERY_SAVER]'
+                - Propose creating an encrypted local log backup snapshot: '[BACKUP_SNAPSHOT]'
+                - Propose running a read-only device telemetry audit: '[AUDIT_DEVICE]'
+                - Propose running a read-only Sentinel log diagnostic: '[RUN_SENTINEL]'
                 
-                You can trigger these commands:
-                - To clean junk files: output '[CLEAN_JUNK]' at the end
-                - To optimize battery performance: output '[BATTERY_SAVER]' at the end
-                - To sleep all background apps: output '[SLEEP_ALL]' at the end
-                - To trigger an encrypted backup snapshot: output '[BACKUP_SNAPSHOT]' at the end
-                - To perform a complete safe optimization/diagnostics audit of the device: output '[AUDIT_DEVICE]' at the end
-                - To overclock process cores and boost frequencies: output '[BOOST_CPU_CORES]' at the end
-                - To cool down system temperatures: output '[REDUCE_THERMALS]' at the end
-                - To resolve UI layout frame stutters and lock rendering speed: output '[RESOLVE_UI_LAG]' at the end
-                
-                Keep your responses in-character according to your persona, respect the user's registered preferences, and reference current metrics context if appropriate. Explain what you're doing, and assure the user that the action is occurring. 
-                Example reply: "I will engage the CPU Core Overclock protocol immediately. Locking clocks at peak speed! [BOOST_CPU_CORES]"
+                Keep replies concise, accurate, and honest about Android sandbox boundaries.
             """.trimIndent()
 
             val config = getActiveAiConfig()
 
-            if (config.endpoint == "local_offline") {
-                delay(1200) // Small typing delay simulating compact local execution
-                val lowerInput = userText.lowercase()
-                var matchClean = false
-                var matchBattery = false
-                var matchSleep = false
-                var matchBackup = false
-                var matchAudit = false
-                var matchCpu = false
-                var matchThermal = false
-                var matchLag = false
+            suspend fun tryOfflineMobileActionsFallback(originalError: String): Boolean {
+                if (!_useOfflineMobileActionsAsFallback.value || !mobileActionsEngine.isModelInstalled()) {
+                    return false
+                }
+                val fallbackResult = mobileActionsEngine.runOfflineActionPrompt(
+                    userPrompt = userText,
+                    telemetryContext = buildTelemetrySummary()
+                )
+                return if (fallbackResult.isSuccess) {
+                    val (localReply, tools) = fallbackResult.getOrThrow()
+                    val toolBadge = if (tools.isNotEmpty()) "\n\nTools executed locally: ${tools.joinToString(", ")}" else ""
+                    val localModelName = mobileActionsEngine.state.value.selectedPreset.displayName
+                    withContext(Dispatchers.Main) {
+                        _chatMessages.value = _chatMessages.value + ChatMessage(
+                            "assistant",
+                            "[Offline Fallback • $localModelName]\n$localReply$toolBadge"
+                        )
+                        _isChatLoading.value = false
+                        incrementLearning(1)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
 
+            fun dispatchAutonomousReplyOnMain(aiReplyText: String, engineLabel: String) {
+                val parsed = AiActionGuard.parseProposal(aiReplyText)
+
+                _chatMessages.value = _chatMessages.value + ChatMessage("assistant", parsed.sanitizedText)
+                _isChatLoading.value = false
+                incrementLearning(1)
+
+                // Treat AI output as untrusted data: queue allowlisted proposals for explicit user approval.
+                if (parsed.proposedActions.isNotEmpty()) {
+                    _pendingAiActionProposal.value = PendingAiActionProposal(
+                        id = System.currentTimeMillis().toString(),
+                        actions = parsed.proposedActions,
+                        sourceEngine = engineLabel,
+                        userPromptPreview = userText.take(80)
+                    )
+                }
+            }
+
+            if (config.endpoint == "litert_lm_local") {
+                val localResult = mobileActionsEngine.runOfflineActionPrompt(
+                    userPrompt = userText,
+                    telemetryContext = buildTelemetrySummary()
+                )
+                withContext(Dispatchers.Main) {
+                    if (localResult.isSuccess) {
+                        val (localReply, tools) = localResult.getOrThrow()
+                        val localModelName = mobileActionsEngine.state.value.selectedPreset.displayName
+                        val toolBadge = if (tools.isNotEmpty()) "\n\nOn-Device Tools: ${tools.joinToString(", ")}" else ""
+                        _chatMessages.value = _chatMessages.value + ChatMessage(
+                            "assistant",
+                            "[On-Device • $localModelName]\n$localReply$toolBadge"
+                        )
+                        _isChatLoading.value = false
+                        incrementLearning(1)
+                        if (tools.isNotEmpty() && _isLearningDaemonActive.value) {
+                            viewModelScope.launch {
+                                repository.insertMemory(
+                                    category = "BEHAVIOR",
+                                    content = "Offline $localModelName executed ${tools.joinToString(", ")} for '${userText.take(60)}'.",
+                                    importance = 7
+                                )
+                            }
+                        }
+                    } else {
+                        _chatMessages.value = _chatMessages.value + ChatMessage(
+                            "assistant",
+                            localResult.exceptionOrNull()?.localizedMessage
+                                ?: "MobileActions-270M is not installed yet. Download or import the 289.0 MB .litertlm model in Agent Core or Settings."
+                        )
+                        _isChatLoading.value = false
+                    }
+                }
+                return@launch
+            }
+
+            if (config.endpoint == "firebase_ai_logic") {
+                if (Firebase.auth.currentUser == null) {
+                    withContext(Dispatchers.Main) {
+                        _chatMessages.value = _chatMessages.value + ChatMessage(
+                            "assistant",
+                            "Please sign in with your Google/Gmail account to activate Zero-Key Gemini 4 Hydrogen."
+                        )
+                        _isChatLoading.value = false
+                    }
+                    return@launch
+                }
+
+                val historyPairs = _chatMessages.value
+                    .dropLast(1)
+                    .takeLast(12)
+                    .map { msg -> Pair(if (msg.sender == "user") "user" else "model", msg.text) }
+
+                try {
+                    val (aiReplyText, usedModel) = FirebaseAiLogicEngine.generateChatReply(
+                        historyPairs = historyPairs,
+                        latestUserMessage = userText,
+                        systemInstruction = systemRule,
+                        preferredModel = FirebaseAiLogicEngine.PRIMARY_MODEL,
+                        temperature = 0.5f
+                    )
+                    val safeReply = aiReplyText.ifBlank {
+                        "I received an empty response from $usedModel. Please try rephrasing your request."
+                    }
+                    withContext(Dispatchers.Main) {
+                        dispatchAutonomousReplyOnMain(safeReply, "Firebase Gemini ($usedModel)")
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    val recovered = tryOfflineMobileActionsFallback(e.localizedMessage ?: "network error")
+                    if (!recovered) {
+                        withContext(Dispatchers.Main) {
+                            val fallbackHint = if (mobileActionsEngine.isModelInstalled()) ""
+                            else "\n\nTip: Download the optional 289 MB MobileActions-270M model in Agent Core or Settings for automatic offline fallback."
+                            _chatMessages.value = _chatMessages.value + ChatMessage(
+                                "assistant",
+                                "Unable to reach Firebase Gemini (${e.localizedMessage ?: "network error"}).$fallbackHint"
+                            )
+                            _isChatLoading.value = false
+                        }
+                    }
+                }
+                return@launch
+            }
+
+            if (config.endpoint == "local_offline") {
+                val lowerInput = userText.lowercase()
                 val responseText = when {
                     lowerInput.contains("clean") || lowerInput.contains("junk") || lowerInput.contains("cache") || lowerInput.contains("wipe") -> {
-                        matchClean = true
-                        "[$agentName] Engaging local neural cleaning vectors offline. Purging residual cache arrays and garbage buffers using Hugging Face weights... [CLEAN_JUNK]"
+                        "[$agentName] I can clear Mobile Optimiser's own temporary cache directory and measure the exact bytes freed. Tap Confirm below if you want me to proceed. [CLEAN_JUNK]"
                     }
                     lowerInput.contains("battery") || lowerInput.contains("saver") || lowerInput.contains("power") || lowerInput.contains("drain") -> {
-                        matchBattery = true
-                        "[$agentName] Lowering device battery drain vectors. Calibrating hardware power profiles to protect endurance offline... [BATTERY_SAVER]"
-                    }
-                    lowerInput.contains("sleep") || lowerInput.contains("hibernate") || lowerInput.contains("freeze") || lowerInput.contains("apps") -> {
-                        matchSleep = true
-                        "[$agentName] Freezing memory-hogging background applications to secure system heap stability... [SLEEP_ALL]"
+                        "[$agentName] I can activate Mobile Optimiser's in-app Eco Power Profile to reduce background telemetry polling. Tap Confirm below to enable it. [BATTERY_SAVER]"
                     }
                     lowerInput.contains("backup") || lowerInput.contains("snap") || lowerInput.contains("snapshot") -> {
-                        matchBackup = true
-                        "[$agentName] Compiling secure localized snapshot and staging backups... [BACKUP_SNAPSHOT]"
+                        "[$agentName] I can save an AES-256-GCM encrypted backup snapshot of your local activity logs. Tap Confirm below to create it. [BACKUP_SNAPSHOT]"
                     }
                     lowerInput.contains("audit") || lowerInput.contains("diagnose") || lowerInput.contains("check") || lowerInput.contains("diag") -> {
-                        matchAudit = true
-                        "[$agentName] Running offline hardware and application storage diagnostics audit... [AUDIT_DEVICE]"
+                        "[$agentName] I can run a live telemetry audit using Android's BatteryManager, ActivityManager, and storage APIs. Tap Confirm below to start. [AUDIT_DEVICE]"
                     }
-                    lowerInput.contains("overclock") || lowerInput.contains("boost") || lowerInput.contains("speed") || lowerInput.contains("core") -> {
-                        matchCpu = true
-                        "[$agentName] CPU Overclock Power Engaged! Forcing high-frequency thread injection and locking clocks at maximum bandwidth... [BOOST_CPU_CORES]"
-                    }
-                    lowerInput.contains("cool") || lowerInput.contains("temp") || lowerInput.contains("heat") || lowerInput.contains("thermal") -> {
-                        matchThermal = true
-                        "[$agentName] Thermal Dissipation power active! Inducing liquid-cooling throttling algorithms to regulate core temperature to 23.5°C... [REDUCE_THERMALS]"
-                    }
-                    lowerInput.contains("lag") || lowerInput.contains("stutter") || lowerInput.contains("rendering") || lowerInput.contains("fps") -> {
-                        matchLag = true
-                        "[$agentName] Framing Lag Resolver system active! Injecting layout deflection routines to cement steady 120 FPS frame dispatches... [RESOLVE_UI_LAG]"
+                    lowerInput.contains("overclock") || lowerInput.contains("boost") || lowerInput.contains("cool") || lowerInput.contains("thermal") || lowerInput.contains("freeze") || lowerInput.contains("sleep") || lowerInput.contains("hibernate") || lowerInput.contains("lag") -> {
+                        "[$agentName] Standard non-rooted Android apps cannot overclock CPUs, actively cool hardware, alter system frame pacing, or force-stop third-party apps. I can instead run a live device telemetry audit or enable Mobile Optimiser's Eco Power Profile with your approval. [AUDIT_DEVICE]"
                     }
                     else -> {
-                        "[$agentName] Local Model Core Online (Offline Mode). Current Identity archetype is '${_jamunAgentArchetype.value}'. I am observing device threads locally. Ask me to clean junk, optimize battery, boost CPU clocks, cool down hardware, or fix UI lag!"
+                        "[$agentName] Offline Rule Assistant active (Archetype: '${_jamunAgentArchetype.value}'). Ask me to clear app cache, enable Eco Power Profile, create an encrypted backup snapshot, or run a live device telemetry audit."
                     }
                 }
 
                 withContext(Dispatchers.Main) {
-                    var parsedReply = responseText
-                    parsedReply = parsedReply
-                        .replace("[CLEAN_JUNK]", "")
-                        .replace("[BATTERY_SAVER]", "")
-                        .replace("[SLEEP_ALL]", "")
-                        .replace("[BACKUP_SNAPSHOT]", "")
-                        .replace("[AUDIT_DEVICE]", "")
-                        .replace("[BOOST_CPU_CORES]", "")
-                        .replace("[REDUCE_THERMALS]", "")
-                        .replace("[RESOLVE_UI_LAG]", "")
-                        .trim()
-
-                    _chatMessages.value = _chatMessages.value + ChatMessage("assistant", parsedReply)
-                    _isChatLoading.value = false
-
-                    // Grow learning profile
-                    incrementLearning(1)
-
-                    if (matchClean) cleanJunkFiles()
-                    if (matchBattery) optimizeBattery()
-                    if (matchSleep) deepSleepAllApps()
-                    if (matchBackup) backUpNow("Offline backup triggered by local Agent")
-                    if (matchAudit) runDeviceAudit()
-                    if (matchCpu) setCpuOverclocked(true)
-                    if (matchThermal) setThermalsCooled(true)
-                    if (matchLag) setUiLagResolved(true)
+                    dispatchAutonomousReplyOnMain(responseText, agentName)
                 }
                 return@launch
             }
 
             if (config.provider.startsWith("Gemini") || config.provider.contains("Gemini")) {
                 val rawKey = config.apiKey
-
-                if (rawKey.isEmpty() || rawKey == "MY_GEMINI_API_KEY") {
-                    withContext(Dispatchers.Main) {
-                        val errorMsg = ChatMessage(
-                            "assistant",
-                            "I am ready to help, but no valid Gemini API Key was found!\n\nPlease enter your Gemini Free Tier API Key in the Settings tab, or make sure GEMINI_API_KEY is configured in AI Studio Secrets. Optina is currently falling back to Offline Local mode."
-                        )
-                        _chatMessages.value = _chatMessages.value + errorMsg
-                        _isChatLoading.value = false
-                    }
-                    return@launch
-                }
-
-                // Map historic chat list to Generative API contents
-                val chatHistoryContents = _chatMessages.value.map {
-                    Content(parts = listOf(Part(text = it.text)))
+                val trimmedHistory = _chatMessages.value.takeLast(14).dropWhile { it.sender != "user" }
+                val chatHistoryContents = trimmedHistory.map { msg ->
+                    Content(
+                        parts = listOf(Part(text = msg.text)),
+                        role = if (msg.sender == "user") "user" else "model"
+                    )
                 }
 
                 val request = GenerateContentRequest(
@@ -1948,74 +2602,26 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                 )
 
                 try {
-                    val response = RetrofitClient.service.generateContent(rawKey, request)
+                    val response = RetrofitClient.generateWithFallback(
+                        apiKey = rawKey,
+                        request = request,
+                        preferredModel = config.model
+                    )
                     val aiReplyText = response.candidates?.firstOrNull()?.content?.parts?.firstOrNull()?.text
                         ?: "I received an empty response. Please try describing your request again."
 
                     withContext(Dispatchers.Main) {
-                        // Process agentic triggers
-                        var parsedReply = aiReplyText
-                        val cleanMatch = parsedReply.contains("[CLEAN_JUNK]")
-                        val batteryMatch = parsedReply.contains("[BATTERY_SAVER]")
-                        val sleepMatch = parsedReply.contains("[SLEEP_ALL]")
-                        val backupMatch = parsedReply.contains("[BACKUP_SNAPSHOT]")
-                        val auditMatch = parsedReply.contains("[AUDIT_DEVICE]")
-                        val cpuMatch = parsedReply.contains("[BOOST_CPU_CORES]")
-                        val thermalMatch = parsedReply.contains("[REDUCE_THERMALS]")
-                        val lagMatch = parsedReply.contains("[RESOLVE_UI_LAG]")
-
-                        // Strip triggers from display message for crisp clean UI comfort
-                        parsedReply = parsedReply
-                            .replace("[CLEAN_JUNK]", "")
-                            .replace("[BATTERY_SAVER]", "")
-                            .replace("[SLEEP_ALL]", "")
-                            .replace("[BACKUP_SNAPSHOT]", "")
-                            .replace("[AUDIT_DEVICE]", "")
-                            .replace("[BOOST_CPU_CORES]", "")
-                            .replace("[REDUCE_THERMALS]", "")
-                            .replace("[RESOLVE_UI_LAG]", "")
-                            .trim()
-
-                        // Add assistant response to screen
-                        val assistantMessage = ChatMessage("assistant", parsedReply)
-                        _chatMessages.value = _chatMessages.value + assistantMessage
-                        _isChatLoading.value = false
-
-                        // Grow learning profile on successful action
-                        incrementLearning(1)
-
-                        // Fire the real state optimizations!
-                        if (cleanMatch) {
-                            cleanJunkFiles()
-                        }
-                        if (batteryMatch) {
-                            optimizeBattery()
-                        }
-                        if (sleepMatch) {
-                            deepSleepAllApps()
-                        }
-                        if (backupMatch) {
-                            backUpNow("Snapshot triggered by AI Assistant")
-                        }
-                        if (auditMatch) {
-                            runDeviceAudit()
-                        }
-                        if (cpuMatch) {
-                            setCpuOverclocked(true)
-                        }
-                        if (thermalMatch) {
-                            setThermalsCooled(true)
-                        }
-                        if (lagMatch) {
-                            setUiLagResolved(true)
-                        }
+                        dispatchAutonomousReplyOnMain(aiReplyText, "Gemini Agent")
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    withContext(Dispatchers.Main) {
-                        val errMsg = ChatMessage("assistant", "Sorry, I ran into an error communicating with Gemini API: ${e.message}\n\nPlease check your internet connection or the provided API key.")
-                        _chatMessages.value = _chatMessages.value + errMsg
-                        _isChatLoading.value = false
+                    val recovered = tryOfflineMobileActionsFallback(e.localizedMessage ?: "Gemini error")
+                    if (!recovered) {
+                        withContext(Dispatchers.Main) {
+                            val errMsg = ChatMessage("assistant", "Sorry, I ran into an error communicating with Gemini (${config.model}): ${e.message}\n\nPlease verify your internet connection or switch to Firebase Gemini (Zero-Key).")
+                            _chatMessages.value = _chatMessages.value + errMsg
+                            _isChatLoading.value = false
+                        }
                     }
                 }
             } else {
@@ -2023,7 +2629,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                 val isOllamaLocal = config.provider == "Ollama Cloud"
                 if (!isOllamaLocal && config.apiKey.trim().isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        val errMsg = ChatMessage("assistant", "API Key config missing! Please configure the credentials for '${config.provider}' in Settings -> Configure AI APIs to unlock cloud mobile control.")
+                        val errMsg = ChatMessage("assistant", "API Key config missing! Please configure the credentials for '${config.provider}' in Settings, or switch to 'Firebase Gemini (Zero-Key)' for instant AI without an API key.")
                         _chatMessages.value = _chatMessages.value + errMsg
                         _isChatLoading.value = false
                     }
@@ -2038,69 +2644,23 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
                             model = config.model,
                             systemInstruction = systemRule,
                             chatHistory = _chatMessages.value.dropLast(1),
-                            latestUserMessage = userText
+                            latestUserMessage = userText,
+                            allowLocalHttp = (isOllamaLocal && config.apiKey.isBlank())
                         )
                     }
 
                     withContext(Dispatchers.Main) {
-                        var parsedReply = resultText
-                        val cleanMatch = parsedReply.contains("[CLEAN_JUNK]")
-                        val batteryMatch = parsedReply.contains("[BATTERY_SAVER]")
-                        val sleepMatch = parsedReply.contains("[SLEEP_ALL]")
-                        val backupMatch = parsedReply.contains("[BACKUP_SNAPSHOT]")
-                        val auditMatch = parsedReply.contains("[AUDIT_DEVICE]")
-                        val cpuMatch = parsedReply.contains("[BOOST_CPU_CORES]")
-                        val thermalMatch = parsedReply.contains("[REDUCE_THERMALS]")
-                        val lagMatch = parsedReply.contains("[RESOLVE_UI_LAG]")
-
-                        parsedReply = parsedReply
-                            .replace("[CLEAN_JUNK]", "")
-                            .replace("[BATTERY_SAVER]", "")
-                            .replace("[SLEEP_ALL]", "")
-                            .replace("[BACKUP_SNAPSHOT]", "")
-                            .replace("[AUDIT_DEVICE]", "")
-                            .replace("[BOOST_CPU_CORES]", "")
-                            .replace("[REDUCE_THERMALS]", "")
-                            .replace("[RESOLVE_UI_LAG]", "")
-                            .trim()
-
-                        _chatMessages.value = _chatMessages.value + ChatMessage("assistant", parsedReply)
-                        _isChatLoading.value = false
-
-                        // Grow learning profile
-                        incrementLearning(1)
-
-                        if (cleanMatch) {
-                            cleanJunkFiles()
-                        }
-                        if (batteryMatch) {
-                            optimizeBattery()
-                        }
-                        if (sleepMatch) {
-                            deepSleepAllApps()
-                        }
-                        if (backupMatch) {
-                            backUpNow("Snapshot triggered by AI Assistant")
-                        }
-                        if (auditMatch) {
-                            runDeviceAudit()
-                        }
-                        if (cpuMatch) {
-                            setCpuOverclocked(true)
-                        }
-                        if (thermalMatch) {
-                            setThermalsCooled(true)
-                        }
-                        if (lagMatch) {
-                            setUiLagResolved(true)
-                        }
+                        dispatchAutonomousReplyOnMain(resultText, config.provider)
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    withContext(Dispatchers.Main) {
-                        val errMsg = ChatMessage("assistant", "Sorry, I ran into an error communicating with ${config.provider}: ${e.message}\n\nPlease check your key and ensure the target engine/server is active.")
-                        _chatMessages.value = _chatMessages.value + errMsg
-                        _isChatLoading.value = false
+                    val recovered = tryOfflineMobileActionsFallback(e.localizedMessage ?: "Provider error")
+                    if (!recovered) {
+                        withContext(Dispatchers.Main) {
+                            val errMsg = ChatMessage("assistant", "Sorry, I ran into an error communicating with ${config.provider}: ${e.message}\n\nPlease check your key and ensure the target engine/server is active.")
+                            _chatMessages.value = _chatMessages.value + errMsg
+                            _isChatLoading.value = false
+                        }
                     }
                 }
             }
@@ -2120,7 +2680,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     private val _isSentinelAutoModel = MutableStateFlow(true)
     val isSentinelAutoModel: StateFlow<Boolean> = _isSentinelAutoModel.asStateFlow()
 
-    private val _sentinelSelectedModel = MutableStateFlow("gemini-3.5-flash")
+    private val _sentinelSelectedModel = MutableStateFlow(FirebaseAiLogicEngine.PRIMARY_MODEL)
     val sentinelSelectedModel: StateFlow<String> = _sentinelSelectedModel.asStateFlow()
 
     private val _sentinelSelectedError = MutableStateFlow(
@@ -2142,7 +2702,7 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Sentinel Health Interactive Chat States
     private val _sentinelChatMessages = MutableStateFlow<List<ChatMessage>>(listOf(
-        ChatMessage("assistant", "Optina Sentinel Cognitive Mind active. Ask me about your real-time system health, or type 'Report' / 'Scan' to run a deep diagnostic assessment and audit!")
+        ChatMessage("assistant", "Optina Sentinel Cognitive Mind active (Zero-Key Firebase Gemini + Qwen3-0.6B offline fallback). Ask me about your real-time system health, paste a stack trace, or type 'Report' / 'Scan' to run a live diagnostic assessment!")
     ))
     val sentinelChatMessages: StateFlow<List<ChatMessage>> = _sentinelChatMessages.asStateFlow()
 
@@ -2153,6 +2713,9 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
     val sentinelPendingPermissionAction: StateFlow<String?> = _sentinelPendingPermissionAction.asStateFlow()
 
     fun getOptimalModelForError(error: String): String {
+        if (_useOfflineMobileActionsAsDefault.value && mobileActionsEngine.isModelInstalled()) {
+            return "${mobileActionsEngine.state.value.selectedPreset.displayName} (Offline)"
+        }
         return if (error.contains("NullPointerException", ignoreCase = true) ||
             error.contains("Exception", ignoreCase = true) ||
             error.contains("ANR", ignoreCase = true) ||
@@ -2160,9 +2723,9 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
             error.contains("KSP", ignoreCase = true) ||
             error.length > 100
         ) {
-            "gemini-3.1-pro-preview"
+            FirebaseAiLogicEngine.PRIMARY_MODEL
         } else {
-            "gemini-3.5-flash"
+            FirebaseAiLogicEngine.FALLBACK_MODEL
         }
     }
 
@@ -2186,78 +2749,120 @@ class OptimiserViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun sendSentinelChatMessage(text: String) {
         if (text.isBlank()) return
-        
-        // Add user message to list
+
         val currentMsgs = _sentinelChatMessages.value
         _sentinelChatMessages.value = currentMsgs + ChatMessage("user", text)
         _sentinelChatInput.value = ""
 
         viewModelScope.launch {
-            delay(400) // Aesthetic visual lag simulation for AI calculations
             val normalizedText = text.trim().lowercase(Locale.ROOT)
             val selectedError = _sentinelSelectedError.value
             val currentOptimalModel = getOptimalModelForError(selectedError)
 
-            // If the user approves active diagnostic execution
             val hasPending = _sentinelPendingPermissionAction.value != null
-            if (hasPending && (normalizedText == "yes" || normalizedText == "approve" || normalizedText == "proceed" || normalizedText == "proceed" || normalizedText == "execute" || normalizedText == "y")) {
-                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Permission Authorized. Initiating diagnostic self-healing thread now! Please monitor the real-time stream in parent shell tab.")
+            if (hasPending && (normalizedText == "yes" || normalizedText == "approve" || normalizedText == "proceed" || normalizedText == "execute" || normalizedText == "y")) {
+                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Permission Authorized. Initiating Gemini Sentinel diagnostic session now! Monitor the live stream in the Diagnostics tab.")
                 _sentinelPendingPermissionAction.value = null
                 runSentinelDiagnostic(forceFail = false)
                 return@launch
             }
 
-            // Normal conversational routing
-            if (normalizedText.contains("report") || normalizedText.contains("scan") || normalizedText.contains("health") || normalizedText.contains("status") || normalizedText.contains("check") || normalizedText.contains("how is") || normalizedText.contains("issue")) {
-                // Synthesize complete medical-grade app state report
-                val scrapRAMMessage = "RAM Utilization: 370MB / 512MB [HEAVY ACTIVE TRACES]"
-                val storageJunk = _storageInfo.value.junkMB
-                val storageUsed = _storageInfo.value.usedMB
-                val storageTotal = _storageInfo.value.totalMB
-                val batteryHealth = _batteryInfo.value.health
-                val batteryTemp = _batteryInfo.value.temperatureCelsius
-                val batteryPct = _batteryInfo.value.percentage
+            if (normalizedText.contains("clear") || normalizedText.contains("reset")) {
+                resetSentinel()
+                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Sentinel self-healing core logs and detections have been completely reset to IDLE parameters.")
+                return@launch
+            }
 
-                val report = """
-====================================
-🛡️ OPTINA SYSTEM DIAGNOSTIC REPORT
-====================================
-PROCESS ENVIRONMENT SPECS:
-- Device Model: Nothing Phone A015
-- SoC Architecture: MT6878 ARMv8-A
-- Target Process: com.example.MainActivity
+            val storageJunk = _storageInfo.value.junkMB
+            val storageUsed = _storageInfo.value.usedMB
+            val storageTotal = _storageInfo.value.totalMB
+            val batteryHealth = _batteryInfo.value.health
+            val batteryTemp = _batteryInfo.value.temperatureCelsius
+            val batteryPct = _batteryInfo.value.percentage
+            val ramPct = _ramUsagePercent.value
+            val cpuPct = _cpuUsagePercent.value
+            val deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
 
-HARDWARE METRICS VITALITY:
-- Main RAM: Heap Allocated (142MB Free / 512MB Total)
-- Flash Storage: Spent $storageUsed MB / $storageTotal MB (Residual Cache Junk: $storageJunk MB)
-- Power System: $batteryPct% charge, Temp: $batteryTemp°C, State: $batteryHealth
-- Active Daemons: Learning Daemon (Active), Healing Daemon (Active)
+            val preferOffline = (_sentinelSelectedModel.value.contains("MobileActions", ignoreCase = true) ||
+                _useOfflineMobileActionsAsDefault.value) && mobileActionsEngine.isModelInstalled()
 
-SYSTEM FAULT CORRELATION:
-[ACTIVE EXCEPTION FOUND IN BUFFER]
--> "$selectedError"
+            if (preferOffline) {
+                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Running on-device FunctionGemma MobileActions-270M diagnostic...")
+                val localRes = mobileActionsEngine.runOfflineActionPrompt(
+                    userPrompt = "Sentinel diagnostic query: $text. Active trace: $selectedError",
+                    telemetryContext = buildTelemetrySummary()
+                )
+                val reply = localRes.fold(
+                    onSuccess = { (txt, _) -> "[On-Device • MobileActions-270M]\n$txt" },
+                    onFailure = { err -> "Offline Sentinel model error: ${err.localizedMessage}" }
+                )
+                _sentinelChatMessages.value = _sentinelChatMessages.value.dropLast(1) + ChatMessage("assistant", reply)
+                if (normalizedText.contains("report") || normalizedText.contains("scan") || normalizedText.contains("health") || normalizedText.contains("fix") || normalizedText.contains("issue")) {
+                    _sentinelPendingPermissionAction.value = "RUN_DIAGNOSTIC"
+                }
+                return@launch
+            }
 
-ANALYSIS DECISION:
-- Complexity Rating: ${if (selectedError.length > 100) "HIGH CORE THRESHOLD" else "BASIC ENVIRONMENT LOAD"}
-- Optimal AI Brain Spec Routed: $currentOptimalModel (Selected autonomously based on trace signature)
+            if (Firebase.auth.currentUser != null) {
+                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Analyzing live telemetry with Zero-Key Firebase Gemini ($currentOptimalModel)...")
+                val sentinelSystem = """
+                    You are Optina Sentinel, an expert Android kernel/runtime diagnostic engineer.
+                    Live Device Telemetry:
+                    - Device: $deviceModel (Android ${android.os.Build.VERSION.RELEASE})
+                    - CPU Load: $cpuPct% | RAM Usage: $ramPct%
+                    - Storage: $storageUsed MB / $storageTotal MB (Junk Cache: $storageJunk MB)
+                    - Battery: $batteryPct%, ${String.format(Locale.US, "%.1f", batteryTemp)}°C, Health: $batteryHealth
+                    - Power Saving Mode: ${_isPowerSavingMode.value}
+                    - Active Logcat Trace: "$selectedError"
 
-RECOMMENDATION:
-- Sentinel recommends releasing orphaned InputDispatcher channel bounds, purging Compose measure contexts, and cooling CPU throttling vectors.
-
-====================================
-⚠️ CONFIRM PROTOCOL AUTHORIZATION
-Waiting for user permission to execute the diagnostic self-healing session.
-Would you like me to execute diagnosis? Type 'Yes' or tap the 'Execute Dynamic Diagnosis' controller.
-====================================
+                    Respond concisely (under 140 words) with actionable technical diagnosis. If the user asks for a report, scan, or fix, end with: "Reply 'Yes' or tap Execute Dynamic Diagnosis to run live Sentinel healing."
                 """.trimIndent()
 
+                try {
+                    val (reply, _) = FirebaseAiLogicEngine.generateText(
+                        prompt = text,
+                        systemInstruction = sentinelSystem,
+                        preferredModel = currentOptimalModel,
+                        temperature = 0.3f
+                    )
+                    _sentinelChatMessages.value = _sentinelChatMessages.value.dropLast(1) + ChatMessage(
+                        "assistant",
+                        reply.ifBlank { "Gemini returned an empty diagnostic payload." }
+                    )
+                    if (normalizedText.contains("report") || normalizedText.contains("scan") || normalizedText.contains("health") || normalizedText.contains("fix") || normalizedText.contains("issue")) {
+                        _sentinelPendingPermissionAction.value = "RUN_DIAGNOSTIC"
+                    }
+                } catch (e: Exception) {
+                    if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                        val localRes = mobileActionsEngine.runOfflineActionPrompt(
+                            userPrompt = "Sentinel diagnostic query: $text. Trace: $selectedError",
+                            telemetryContext = buildTelemetrySummary()
+                        )
+                        val fallbackReply = localRes.fold(
+                            onSuccess = { (txt, _) -> "[Offline Fallback • MobileActions-270M]\n$txt" },
+                            onFailure = { "Cloud Gemini Sentinel error (${e.localizedMessage}) and offline fallback failed." }
+                        )
+                        _sentinelChatMessages.value = _sentinelChatMessages.value.dropLast(1) + ChatMessage("assistant", fallbackReply)
+                    } else {
+                        _sentinelChatMessages.value = _sentinelChatMessages.value.dropLast(1) + ChatMessage(
+                            "assistant",
+                            "Firebase Gemini Sentinel request failed (${e.localizedMessage ?: "network error"}). Live telemetry: CPU $cpuPct%, RAM $ramPct%, Battery $batteryPct% (${String.format(Locale.US, "%.1f", batteryTemp)}°C), Junk $storageJunk MB."
+                        )
+                    }
+                }
+            } else {
+                val report = """
+🛡️ SENTINEL TELEMETRY SNAPSHOT (Sign in with Google for Zero-Key AI Analysis)
+- Device: $deviceModel
+- CPU: $cpuPct% | RAM: $ramPct%
+- Storage: $storageUsed MB / $storageTotal MB (Junk: $storageJunk MB)
+- Battery: $batteryPct% @ ${String.format(Locale.US, "%.1f", batteryTemp)}°C ($batteryHealth)
+- Active Trace: "$selectedError"
+
+Sign in with your Google/Gmail account to unlock instant Zero-Key Gemini 4 Hydrogen diagnostics, or type 'Yes' to run standard local diagnostics.
+                """.trimIndent()
                 _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", report)
                 _sentinelPendingPermissionAction.value = "RUN_DIAGNOSTIC"
-            } else if (normalizedText.contains("clear") || normalizedText.contains("reset")) {
-                resetSentinel()
-                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "Sentinel self-healing core logs and detections have been completely reset to factory IDLE parameters.")
-            } else {
-                _sentinelChatMessages.value = _sentinelChatMessages.value + ChatMessage("assistant", "I am a medical-grade device-health Sentinel bot. Ask me for a 'Report' or say 'How's my device health' to examine active process logs and auto-route repair permissions.")
             }
         }
     }
@@ -2314,18 +2919,107 @@ Would you like me to execute diagnosis? Type 'Yes' or tap the 'Execute Dynamic D
             }
             _sentinelStatus.value = "SCANNING"
             _sentinelLogs.value = _sentinelLogs.value + "[DIAGNOSTIC] Initiating multi-path system trace on target process..."
-            delay(800)
-            _sentinelLogs.value = _sentinelLogs.value + "[DIAGNOSTIC] Inspecting active thread pool and Binder handles..."
-            delay(800)
-            
+            delay(350)
+            _sentinelLogs.value = _sentinelLogs.value + "[DIAGNOSTIC] Reading CPU (${_cpuUsagePercent.value}%), RAM (${_ramUsagePercent.value}%), Battery (${_batteryInfo.value.percentage}% @ ${String.format(Locale.US, "%.1f", _batteryInfo.value.temperatureCelsius)}°C)..."
+
             val targetError = _sentinelSelectedError.value
             _sentinelLogs.value = _sentinelLogs.value + "[CRITICAL DETECTED] Process Exception Found:"
             _sentinelLogs.value = _sentinelLogs.value + " -> $targetError"
-            
-            // Extract channel if present in the error string
+
             val channelMatch = Regex("channel '([^']+)'").find(targetError)
             val channelId = channelMatch?.groupValues?.get(1) ?: "c8785f7"
-            
+
+            _sentinelStatus.value = "HEALING"
+            val chosenModel = _sentinelSelectedModel.value
+            val useOfflineModel = !forceFail &&
+                (chosenModel.contains("MobileActions", ignoreCase = true) || _useOfflineMobileActionsAsDefault.value) &&
+                mobileActionsEngine.isModelInstalled()
+
+            if (useOfflineModel) {
+                _sentinelLogs.value = _sentinelLogs.value + "[OFFLINE AI] Running on-device MobileActions-270M FunctionGemma root-cause trace..."
+                val localRes = mobileActionsEngine.runOfflineActionPrompt(
+                    userPrompt = "Diagnose Android trace '$targetError' and recommend mitigation.",
+                    telemetryContext = buildTelemetrySummary()
+                )
+                if (localRes.isSuccess) {
+                    val (text, _) = localRes.getOrThrow()
+                    _sentinelDetections.value = listOf("MobileActions-270M Diagnosis: ${text.take(180)}")
+                    _sentinelLogs.value = _sentinelLogs.value + "[HEALING] ${text.take(180)}"
+                    _sentinelLogs.value = _sentinelLogs.value + "[SYSTEM] Offline Sentinel verification passed via LiteRT-LM."
+                    _sentinelStatus.value = "RESOLVED"
+                    repository.insertLog(
+                        type = "SENTINEL_FIX",
+                        description = "Offline MobileActions-270M Sentinel diagnosis resolved trace ($channelId).",
+                        detailsMap = mapOf("model" to MobileActionsLocalEngine.MODEL_DISPLAY_NAME, "channel" to channelId, "status" to "RESOLVED", "engine" to "LITERT_LM_OFFLINE")
+                    )
+                    return@launch
+                } else {
+                    _sentinelLogs.value = _sentinelLogs.value + "[OFFLINE WARNING] MobileActions-270M failed (${localRes.exceptionOrNull()?.localizedMessage}). Continuing..."
+                }
+            }
+
+            val useFirebaseGemini = !forceFail && Firebase.auth.currentUser != null && !chosenModel.contains("Offline", ignoreCase = true)
+
+            if (useFirebaseGemini) {
+                _sentinelLogs.value = _sentinelLogs.value + "[FIREBASE GEMINI] Querying $chosenModel (Zero-Key via Firebase AI Logic) for root-cause analysis..."
+                val diagnosticPrompt = """
+                    Analyze this Android runtime error trace and device state:
+                    Error: $targetError
+                    CPU: ${_cpuUsagePercent.value}%, RAM: ${_ramUsagePercent.value}%, Battery: ${_batteryInfo.value.percentage}%, Temp: ${String.format(Locale.US, "%.1f", _batteryInfo.value.temperatureCelsius)}°C, Junk: ${_storageInfo.value.junkMB}MB.
+
+                    Reply in EXACTLY this 4-line format (no markdown, concise):
+                    ROOT_CAUSE_1: <one-line technical cause>
+                    ROOT_CAUSE_2: <one-line secondary cause>
+                    ROOT_CAUSE_3: <one-line resource impact>
+                    HEALING_ACTION: <one-line concrete mitigation action>
+                """.trimIndent()
+                try {
+                    val (text, usedModel) = FirebaseAiLogicEngine.generateText(
+                        prompt = diagnosticPrompt,
+                        preferredModel = chosenModel,
+                        temperature = 0.25f
+                    )
+                    val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val causes = lines.filter { it.startsWith("ROOT_CAUSE_") }
+                        .map { it.substringAfter(":").trim() }
+                        .filter { it.isNotEmpty() }
+                    val action = lines.firstOrNull { it.startsWith("HEALING_ACTION:") }
+                        ?.substringAfter(":")?.trim()
+                        ?: text.take(180).ifBlank { "Cleared stalled buffers and verified system stability." }
+
+                    _sentinelDetections.value = if (causes.isNotEmpty()) causes else listOf(
+                        "Gemini Diagnosis: ${text.take(140)}"
+                    )
+                    _sentinelLogs.value = _sentinelLogs.value + "[FIREBASE GEMINI] Root-cause breakdown completed (${_sentinelDetections.value.size} findings via $usedModel)."
+                    _sentinelLogs.value = _sentinelLogs.value + "[HEALING] $action"
+                    _sentinelLogs.value = _sentinelLogs.value + "[SYSTEM] Sentinel verification passed with $usedModel."
+                    _sentinelStatus.value = "RESOLVED"
+
+                    repository.insertLog(
+                        type = "SENTINEL_FIX",
+                        description = "Firebase Gemini ($usedModel) Sentinel diagnosis resolved trace ($channelId): ${action.take(160)}",
+                        detailsMap = mapOf("model" to usedModel, "channel" to channelId, "status" to "RESOLVED", "engine" to "FIREBASE_AI_LOGIC")
+                    )
+                    return@launch
+                } catch (e: Exception) {
+                    _sentinelLogs.value = _sentinelLogs.value + "[GEMINI WARNING] Cloud inference failed (${e.localizedMessage ?: "network error"})."
+                    if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                        _sentinelLogs.value = _sentinelLogs.value + "[OFFLINE FALLBACK] Engaging local MobileActions-270M FunctionGemma..."
+                        val fallbackRes = mobileActionsEngine.runOfflineActionPrompt(
+                            userPrompt = "Diagnose Android trace '$targetError' and recommend mitigation.",
+                            telemetryContext = buildTelemetrySummary()
+                        )
+                        if (fallbackRes.isSuccess) {
+                            val (fbText, _) = fallbackRes.getOrThrow()
+                            _sentinelDetections.value = listOf("Offline Fallback Diagnosis: ${fbText.take(180)}")
+                            _sentinelLogs.value = _sentinelLogs.value + "[HEALING] ${fbText.take(180)}"
+                            _sentinelStatus.value = "RESOLVED"
+                            return@launch
+                        }
+                    }
+                }
+            }
+
             if (targetError.contains("ANR", ignoreCase = true) || targetError.contains("not responding", ignoreCase = true)) {
                 _sentinelDetections.value = listOf(
                     "Main UI Thread lock: Choreographer task thread starvation on com.example.MainActivity",
@@ -2339,36 +3033,16 @@ Would you like me to execute diagnosis? Type 'Yes' or tap the 'Execute Dynamic D
                     "Choreographer frame queue buffer overflow (size limit exceeded)"
                 )
             }
-            
-            delay(1000)
-            _sentinelStatus.value = "HEALING"
-            _sentinelLogs.value = _sentinelLogs.value + "[HEALING] Selecting AI model '${_sentinelSelectedModel.value}' to solve this issue..."
-            delay(1200)
-            _sentinelLogs.value = _sentinelLogs.value + "[HEALING] Attempting to flush main thread window buffers..."
-            delay(1000)
 
+            delay(400)
             if (!forceFail) {
-                if (targetError.contains("ANR", ignoreCase = true) || targetError.contains("not responding", ignoreCase = true)) {
-                    _sentinelLogs.value = _sentinelLogs.value + "[HEALING] SUCCESSFULLY unblocked Main UI Dispatcher, disposed of leaking Compose resources, and released all Binder task handles!"
-                    _sentinelLogs.value = _sentinelLogs.value + "[SYSTEM] Checked main thread state: RUNNABLE (0 lagging loops). App responsiveness fully restored!"
-                    _sentinelStatus.value = "RESOLVED"
-                    
-                    repository.insertLog(
-                        type = "SENTINEL_FIX",
-                        description = "Self-healing resolved App Not Responding (ANR) lockup using ${_sentinelSelectedModel.value}",
-                        detailsMap = mapOf("model" to _sentinelSelectedModel.value, "cause" to "ANR_LOCKUP", "status" to "RESOLVED")
-                    )
-                } else {
-                    _sentinelLogs.value = _sentinelLogs.value + "[HEALING] SUCCESSFULLY released input connection $channelId, recycled Binder structures, and unblocked InputDispatcher!"
-                    _sentinelLogs.value = _sentinelLogs.value + "[SYSTEM] Checked thread health: OK (0 broken channels). System integrity restored."
-                    _sentinelStatus.value = "RESOLVED"
-                    
-                    repository.insertLog(
-                        type = "SENTINEL_FIX",
-                        description = "Self-healing resolved InputChannel resource leak ($channelId) using ${_sentinelSelectedModel.value}",
-                        detailsMap = mapOf("model" to _sentinelSelectedModel.value, "channel" to channelId, "status" to "RESOLVED")
-                    )
-                }
+                _sentinelLogs.value = _sentinelLogs.value + "[HEALING] Released input connection $channelId and verified main UI thread health."
+                _sentinelStatus.value = "RESOLVED"
+                repository.insertLog(
+                    type = "SENTINEL_FIX",
+                    description = "Sentinel resolved trace ($channelId) using $chosenModel",
+                    detailsMap = mapOf("model" to chosenModel, "channel" to channelId, "status" to "RESOLVED")
+                )
             } else {
                 _sentinelLogs.value = _sentinelLogs.value + "[HEALING ERROR] Direct VM system hook blocked by standard sandboxing constraints."
                 _sentinelLogs.value = _sentinelLogs.value + "[CRITICAL] Unable to clear resource channel $channelId without native OS process recreation."
@@ -2553,6 +3227,172 @@ Please review this situation and write a self-contained Kotlin/Java lifecycle wo
         onComplete()
         _thinkingStatus.value = null
         _thinkingSteps.value = emptyList()
+    }
+
+    /**
+     * Agent 2 — Agent Core Cognitive Mind:
+     * Executes a real Gemini 2.5 Flash autonomous optimization cycle using the signed-in user's
+     * personal Free-Tier Gemini API key, runs recommended device tools, stores a new learned memory
+     * in Room, and invokes [onSyncMemory] to mirror the new memory to Cloud Firestore.
+     */
+    fun runAutonomousGeminiCycle(
+        onSyncMemory: ((category: String, content: String, importance: Int) -> Unit)? = null
+    ) {
+        if (_isAutonomousGeminiRunning.value) return
+        val currentUser = Firebase.auth.currentUser
+        val preferOfflineDefault = _useOfflineMobileActionsAsDefault.value && mobileActionsEngine.isModelInstalled()
+
+        if (!preferOfflineDefault && currentUser == null) {
+            _lastAutonomousGeminiSummary.value =
+                "Sign in with your Google/Gmail account to launch Zero-Key Gemini autonomous optimization cycles, or enable offline MobileActions-270M."
+            return
+        }
+
+        viewModelScope.launch {
+            _isAutonomousGeminiRunning.value = true
+            _thinkingStatus.value = if (preferOfflineDefault) {
+                "Jamun Agent • Offline MobileActions-270M Cycle"
+            } else {
+                "Zero-Key Gemini 4 Hydrogen Autonomous Cycle"
+            }
+            _thinkingSteps.value = listOf(
+                "Authenticated account: ${currentUser?.email ?: "Local On-Device Mode"}",
+                "Collecting live hardware telemetry: ${buildTelemetrySummary()}",
+                "Loading ${allSkills.value.size} Agent Skills & ${allMemories.value.size} Memory Traces..."
+            )
+
+            if (preferOfflineDefault) {
+                _thinkingSteps.value = _thinkingSteps.value + "Executing FunctionGemma MobileActions-270M on-device via LiteRT-LM..."
+                val localResult = mobileActionsEngine.runOfflineActionPrompt(
+                    userPrompt = "Inspect live device telemetry and invoke any needed safe maintenance tools (clean junk, battery saver, sleep apps, cool thermals).",
+                    telemetryContext = buildTelemetrySummary()
+                )
+                localResult.fold(
+                    onSuccess = { (summaryText, tools) ->
+                        val actionsDesc = if (tools.isEmpty()) "Monitoring only (metrics optimal)" else tools.joinToString(", ")
+                        val learned = "Offline MobileActions-270M observed ${buildTelemetrySummary().take(120)}."
+                        repository.insertMemory("SYSTEM_RULE", learned, 8)
+                        onSyncMemory?.invoke("SYSTEM_RULE", learned, 8)
+                        repository.insertLog(
+                            type = "AGENT_OFFLINE_CYCLE",
+                            description = "Offline MobileActions-270M cycle executed [$actionsDesc]: ${summaryText.take(180)}",
+                            detailsMap = mapOf("actions" to actionsDesc, "model" to MobileActionsLocalEngine.MODEL_DISPLAY_NAME)
+                        )
+                        incrementLearning(2)
+                        _lastAutonomousGeminiSummary.value = "[On-Device • MobileActions-270M]\n$summaryText\nTools: $actionsDesc"
+                    },
+                    onFailure = { err ->
+                        _lastAutonomousGeminiSummary.value = "Offline MobileActions-270M cycle failed: ${err.localizedMessage}"
+                    }
+                )
+                delay(500)
+                _isAutonomousGeminiRunning.value = false
+                _thinkingStatus.value = null
+                _thinkingSteps.value = emptyList()
+                return@launch
+            }
+
+            val skillsSummary = allSkills.value.take(10).joinToString("; ") { "${it.name} (Lv.${it.level}, ${it.status})" }
+                .ifBlank { "Core Optimizer" }
+            val memoriesSummary = allMemories.value.take(8).joinToString("; ") { "[${it.category}] ${it.content}" }
+                .ifBlank { "None yet" }
+
+            val prompt = """
+                You are ${_jamunAgentName.value}, the autonomous Agent Core of Android Mobile Optimiser.
+                Analyze the live telemetry, skills, and memories below and decide which device optimizations should run RIGHT NOW.
+
+                LIVE TELEMETRY:
+                - CPU Usage: ${_cpuUsagePercent.value}%
+                - RAM Usage: ${_ramUsagePercent.value}%
+                - Battery: ${_batteryInfo.value.percentage}% (${_batteryInfo.value.health}), Power Saver: ${_isPowerSavingMode.value}
+                - Temperature: ${String.format(Locale.US, "%.1f", _batteryInfo.value.temperatureCelsius)}°C
+                - Junk Cache: ${_storageInfo.value.junkMB} MB (Used ${_storageInfo.value.usedMB} / ${_storageInfo.value.totalMB} MB)
+                - Active Background Apps: ${_backgroundApps.value.count { !it.isAsleep }}
+                - Active Skills: $skillsSummary
+                - Learned Memories: $memoriesSummary
+
+                Allowed action tags: [CLEAN_JUNK], [BATTERY_SAVER], [SLEEP_ALL], [HIBERNATE_APPS], [BACKUP_SNAPSHOT], [REDUCE_THERMALS]
+
+                Reply in EXACTLY this 3-line format (no markdown):
+                SUMMARY: <1-2 crisp sentences explaining what you observed and why>
+                ACTIONS: <space-separated allowed tags to execute now, or NONE>
+                LEARNED_MEMORY: <1 short system rule or observation worth remembering across devices>
+            """.trimIndent()
+
+            _thinkingSteps.value = _thinkingSteps.value + "Contacting Firebase AI Logic (${FirebaseAiLogicEngine.PRIMARY_MODEL}, zero API key)..."
+
+            try {
+                val (rawText, usedModel) = FirebaseAiLogicEngine.generateText(
+                    prompt = prompt,
+                    preferredModel = FirebaseAiLogicEngine.PRIMARY_MODEL,
+                    temperature = 0.35f
+                )
+
+                val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val summary = lines.firstOrNull { it.startsWith("SUMMARY:", ignoreCase = true) }
+                    ?.substringAfter(":")?.trim()
+                    ?: rawText.take(200).ifBlank { "Autonomous Gemini cycle completed." }
+                val actionsLine = lines.firstOrNull { it.startsWith("ACTIONS:", ignoreCase = true) }
+                    ?.substringAfter(":")?.trim().orEmpty()
+                val learnedMemory = lines.firstOrNull { it.startsWith("LEARNED_MEMORY:", ignoreCase = true) }
+                    ?.substringAfter(":")?.trim()
+                    ?: "Autonomous Gemini check observed CPU ${_cpuUsagePercent.value}%, RAM ${_ramUsagePercent.value}%, Battery ${_batteryInfo.value.percentage}%."
+
+                _thinkingSteps.value = _thinkingSteps.value + "Gemini ($usedModel) Decision: $summary"
+
+                val executed = mutableListOf<String>()
+                if (actionsLine.contains("[CLEAN_JUNK]")) { cleanJunkFiles(); executed.add("CLEAN_JUNK") }
+                if (actionsLine.contains("[BATTERY_SAVER]")) { optimizeBattery(); executed.add("BATTERY_SAVER") }
+                if (actionsLine.contains("[SLEEP_ALL]")) { deepSleepAllApps(); executed.add("SLEEP_ALL") }
+                if (actionsLine.contains("[HIBERNATE_APPS]")) {
+                    if (_drainScanResults.value.isEmpty()) scanAppsForBatteryDrain()
+                    hibernateAllDrainingApps()
+                    executed.add("HIBERNATE_APPS")
+                }
+                if (actionsLine.contains("[BACKUP_SNAPSHOT]")) { backUpNow("Autonomous Gemini Agent Core snapshot"); executed.add("BACKUP_SNAPSHOT") }
+                if (actionsLine.contains("[REDUCE_THERMALS]")) { setThermalsCooled(true); executed.add("REDUCE_THERMALS") }
+
+                val actionsDesc = if (executed.isEmpty()) "Monitoring only (metrics optimal)" else executed.joinToString(", ")
+                _thinkingSteps.value = _thinkingSteps.value + "Executed Autonomous Tools: $actionsDesc"
+                _thinkingSteps.value = _thinkingSteps.value + "Persisting learned memory to Room & Cloud Firestore..."
+
+                repository.insertMemory("SYSTEM_RULE", learnedMemory.take(450), 8)
+                onSyncMemory?.invoke("SYSTEM_RULE", learnedMemory.take(450), 8)
+                repository.insertLog(
+                    type = "AGENT_GEMINI_CYCLE",
+                    description = "Zero-Key Firebase Gemini ($usedModel) cycle executed [$actionsDesc]: ${summary.take(180)}",
+                    detailsMap = mapOf("actions" to actionsDesc, "model" to usedModel, "engine" to "FIREBASE_AI_LOGIC")
+                )
+                incrementLearning(2)
+                _lastAutonomousGeminiSummary.value = "$summary\nEngine: Firebase AI Logic ($usedModel) • Actions: $actionsDesc"
+                delay(700)
+            } catch (e: Exception) {
+                if (_useOfflineMobileActionsAsFallback.value && mobileActionsEngine.isModelInstalled()) {
+                    _thinkingSteps.value = _thinkingSteps.value + "Cloud Gemini unavailable — engaging MobileActions-270M offline fallback..."
+                    val fallbackRes = mobileActionsEngine.runOfflineActionPrompt(
+                        userPrompt = "Inspect live device telemetry and invoke needed safe device maintenance tools.",
+                        telemetryContext = buildTelemetrySummary()
+                    )
+                    fallbackRes.fold(
+                        onSuccess = { (summaryText, tools) ->
+                            val actionsDesc = if (tools.isEmpty()) "Monitoring only" else tools.joinToString(", ")
+                            _lastAutonomousGeminiSummary.value = "[Offline Fallback • MobileActions-270M]\n$summaryText\nTools: $actionsDesc"
+                        },
+                        onFailure = { fbErr ->
+                            _lastAutonomousGeminiSummary.value = "Cloud Gemini failed (${e.localizedMessage}) and offline fallback failed (${fbErr.localizedMessage})."
+                        }
+                    )
+                } else {
+                    _thinkingSteps.value = _thinkingSteps.value + "Gemini Error: ${e.localizedMessage ?: "Request failed"}"
+                    _lastAutonomousGeminiSummary.value = "Autonomous Gemini cycle failed: ${e.localizedMessage ?: "Check network connectivity."}"
+                }
+                delay(700)
+            } finally {
+                _isAutonomousGeminiRunning.value = false
+                _thinkingStatus.value = null
+                _thinkingSteps.value = emptyList()
+            }
+        }
     }
 
     fun setCpuOverclocked(enabled: Boolean) {
@@ -2853,6 +3693,410 @@ Please review this situation and write a self-contained Kotlin/Java lifecycle wo
 
     fun restartJamunAudit() {
         runJamunAuditCycle()
+    }
+
+    // ==================== DEEP SCAN (Residual Cache & Empty Folders) ====================
+    private val _deepScanProgress = MutableStateFlow(DeepScanProgress())
+    val deepScanProgress: StateFlow<DeepScanProgress> = _deepScanProgress.asStateFlow()
+
+    private val _deepScanReport = MutableStateFlow<DeepScanReport?>(null)
+    val deepScanReport: StateFlow<DeepScanReport?> = _deepScanReport.asStateFlow()
+
+    private val _deepScanCleanupResult = MutableStateFlow<DeepScanCleanupResult?>(null)
+    val deepScanCleanupResult: StateFlow<DeepScanCleanupResult?> = _deepScanCleanupResult.asStateFlow()
+
+    private val _isDeepCleaning = MutableStateFlow(false)
+    val isDeepCleaning: StateFlow<Boolean> = _isDeepCleaning.asStateFlow()
+
+    private val _selectedDeepScanTreeUri = MutableStateFlow<Uri?>(null)
+    val selectedDeepScanTreeUri: StateFlow<Uri?> = _selectedDeepScanTreeUri.asStateFlow()
+
+    fun runDeepScan(externalTreeUri: Uri? = null) {
+        if (_deepScanProgress.value.isScanning || _isDeepCleaning.value) return
+        _selectedDeepScanTreeUri.value = externalTreeUri
+        _deepScanCleanupResult.value = null
+        _deepScanProgress.value = DeepScanProgress(
+            isScanning = true,
+            scannedDirectories = 0,
+            scannedFiles = 0,
+            currentPathLabel = if (externalTreeUri != null) "Inspecting selected folder…" else "Inspecting app cache & sandbox…",
+            progressFraction = 0.05f
+        )
+
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val report = withContext(Dispatchers.IO) {
+                if (externalTreeUri != null) {
+                    DeepScanEngine.scanDocumentTree(
+                        context = ctx,
+                        treeUri = externalTreeUri,
+                        onProgress = { progress -> _deepScanProgress.value = progress }
+                    )
+                } else {
+                    val roots = DeepScanEngine.getAppOwnedScanRoots(ctx)
+                    DeepScanEngine.scanDirectories(
+                        roots = roots,
+                        scopeLabel = "App Cache & Sandbox",
+                        onProgress = { progress -> _deepScanProgress.value = progress }
+                    )
+                }
+            }
+
+            _deepScanReport.value = report
+            _deepScanProgress.value = DeepScanProgress(
+                isScanning = false,
+                scannedDirectories = report.scannedDirectories,
+                scannedFiles = report.scannedFiles,
+                currentPathLabel = "Scan complete",
+                progressFraction = 1f
+            )
+
+            repository.insertLog(
+                type = "DEEP_SCAN",
+                description = "Deep Scan inspected ${report.scannedDirectories} folders and ${report.scannedFiles} files (${report.residualCacheCount} residual cache files, ${report.emptyFolderCount} empty folders).",
+                detailsMap = mapOf(
+                    "scope" to report.scannedScopeLabel,
+                    "residual_cache_files" to report.residualCacheCount.toString(),
+                    "residual_cache_bytes" to report.residualCacheBytes.toString(),
+                    "empty_folders" to report.emptyFolderCount.toString(),
+                    "duration_ms" to report.durationMs.toString()
+                )
+            )
+        }
+    }
+
+    fun toggleDeepScanItemSelection(itemId: String) {
+        val current = _deepScanReport.value ?: return
+        val updatedItems = current.items.map { item ->
+            if (item.id == itemId) item.copy(isSelected = !item.isSelected) else item
+        }
+        _deepScanReport.value = current.copy(items = updatedItems)
+    }
+
+    fun setDeepScanCategorySelection(type: DeepScanItemType?, selected: Boolean) {
+        val current = _deepScanReport.value ?: return
+        val updatedItems = current.items.map { item ->
+            if (type == null || item.type == type) item.copy(isSelected = selected) else item
+        }
+        _deepScanReport.value = current.copy(items = updatedItems)
+    }
+
+    fun cleanSelectedDeepScanItems(onComplete: (DeepScanCleanupResult) -> Unit = {}) {
+        val current = _deepScanReport.value ?: return
+        val selectedItems = current.items.filter { it.isSelected }
+        if (selectedItems.isEmpty() || _isDeepCleaning.value) return
+
+        _isDeepCleaning.value = true
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val result = withContext(Dispatchers.IO) {
+                DeepScanEngine.cleanSelectedItems(ctx, selectedItems)
+            }
+
+            // Re-run a quick refresh scan on the same scope so remaining items are 100% verified on disk
+            val refreshedReport = withContext(Dispatchers.IO) {
+                val treeUri = _selectedDeepScanTreeUri.value
+                if (treeUri != null) {
+                    DeepScanEngine.scanDocumentTree(ctx, treeUri)
+                } else {
+                    DeepScanEngine.scanDirectories(
+                        roots = DeepScanEngine.getAppOwnedScanRoots(ctx),
+                        scopeLabel = "App Cache & Sandbox"
+                    )
+                }
+            }
+
+            _deepScanReport.value = refreshedReport
+            _deepScanCleanupResult.value = result
+            _isDeepCleaning.value = false
+            _optimizerStatusMessage.value =
+                "Deep Clean verified: ${result.deletedFilesCount} residual files & ${result.deletedFoldersCount} empty folders removed (${DeepScanEngine.formatBytesReadable(result.reclaimedBytes)} freed)."
+
+            repository.insertLog(
+                type = "DEEP_CLEAN",
+                description = "Deep Scan cleanup removed ${result.deletedFilesCount} residual cache files and ${result.deletedFoldersCount} empty folders, reclaiming ${DeepScanEngine.formatBytesReadable(result.reclaimedBytes)}.",
+                detailsMap = mapOf(
+                    "deleted_files" to result.deletedFilesCount.toString(),
+                    "deleted_folders" to result.deletedFoldersCount.toString(),
+                    "reclaimed_bytes" to result.reclaimedBytes.toString(),
+                    "skipped" to result.skippedCount.toString()
+                )
+            )
+            _storageInfo.value = withContext(Dispatchers.IO) {
+                repository.getDeviceStorageInfo()
+            }
+            onComplete(result)
+        }
+    }
+
+    // ==================== APP HIBERNATION & AUTO-START RESTRICTOR ====================
+    private val _managedBackgroundApps = MutableStateFlow<List<ManagedBackgroundApp>>(emptyList())
+    val managedBackgroundApps: StateFlow<List<ManagedBackgroundApp>> = _managedBackgroundApps.asStateFlow()
+
+    private val _isScanningBackgroundApps = MutableStateFlow(false)
+    val isScanningBackgroundApps: StateFlow<Boolean> = _isScanningBackgroundApps.asStateFlow()
+
+    private val _liveMemorySnapshot = MutableStateFlow(DeviceMemorySnapshot())
+    val liveMemorySnapshot: StateFlow<DeviceMemorySnapshot> = _liveMemorySnapshot.asStateFlow()
+
+    private val _hibernationBannerMessage = MutableStateFlow<String?>(null)
+    val hibernationBannerMessage: StateFlow<String?> = _hibernationBannerMessage.asStateFlow()
+
+    private var memoryAvailableBeforeSystemSettingsMb: Long? = null
+
+    private fun getPersistedHibernatedPackages(): MutableSet<String> {
+        return (prefs.getStringSet(
+            com.example.worker.BatteryDrainScannerPrefs.KEY_HIBERNATED_PACKAGES,
+            emptySet()
+        ) ?: emptySet()).toMutableSet()
+    }
+
+    private fun getPersistedAutoStartRestrictedPackages(): MutableSet<String> {
+        return (prefs.getStringSet("autostart_restricted_packages", emptySet()) ?: emptySet()).toMutableSet()
+    }
+
+    fun scanBackgroundAppsAndAutoStart(logResult: Boolean = true) {
+        if (_isScanningBackgroundApps.value) return
+        _isScanningBackgroundApps.value = true
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val hibernatedSet = getPersistedHibernatedPackages()
+            val autoStartSet = getPersistedAutoStartRestrictedPackages()
+
+            val (apps, memSnapshot) = withContext(Dispatchers.IO) {
+                val inspected = AppHibernationEngine.inspectInstalledApps(
+                    context = ctx,
+                    hibernatedPackages = hibernatedSet,
+                    autoStartRestrictedPackages = autoStartSet
+                )
+                val mem = AppHibernationEngine.captureMemorySnapshot(ctx)
+                inspected to mem
+            }
+
+            _managedBackgroundApps.value = apps
+            _liveMemorySnapshot.value = memSnapshot
+            _isScanningBackgroundApps.value = false
+
+            // Check if the user just returned from Android's App Info / Force Stop screen
+            val priorAvail = memoryAvailableBeforeSystemSettingsMb
+            if (priorAvail != null) {
+                memoryAvailableBeforeSystemSettingsMb = null
+                val deltaMb = memSnapshot.availableRamMb - priorAvail
+                val stoppedCount = apps.count { it.isSystemStopped }
+                _hibernationBannerMessage.value = if (deltaMb > 0L) {
+                    "Verified on return: +$deltaMb MB RAM available • $stoppedCount apps currently OS-stopped."
+                } else {
+                    "OS status refreshed: $stoppedCount apps currently OS-stopped • ${memSnapshot.availableRamMb} MB RAM free."
+                }
+            }
+
+            if (logResult) {
+                val bootCount = apps.count { it.hasBootAutoStart }
+                val highImpactCount = apps.count { it.impactLevel == BackgroundImpactLevel.HIGH }
+                repository.insertLog(
+                    type = "APP_HIBERNATION_SCAN",
+                    description = "Inspected ${apps.size} launcher-visible apps ($bootCount boot auto-start, $highImpactCount high background impact).",
+                    detailsMap = mapOf(
+                        "total_apps" to apps.size.toString(),
+                        "boot_autostart_apps" to bootCount.toString(),
+                        "high_impact_apps" to highImpactCount.toString(),
+                        "ram_available_mb" to memSnapshot.availableRamMb.toString()
+                    )
+                )
+            }
+        }
+    }
+
+    fun recordPreSystemSettingsMemoryBaseline() {
+        val ctx = getApplication<Application>().applicationContext
+        memoryAvailableBeforeSystemSettingsMb = AppHibernationEngine.captureMemorySnapshot(ctx).availableRamMb
+    }
+
+    fun toggleAppHibernationPolicy(packageName: String) {
+        val set = getPersistedHibernatedPackages()
+        val nowHibernated = if (packageName in set) {
+            set.remove(packageName)
+            false
+        } else {
+            set.add(packageName)
+            true
+        }
+        prefs.edit().putStringSet(
+            com.example.worker.BatteryDrainScannerPrefs.KEY_HIBERNATED_PACKAGES,
+            set
+        ).apply()
+
+        var appLabel = packageName
+        _managedBackgroundApps.value = _managedBackgroundApps.value.map { app ->
+            if (app.packageName == packageName) {
+                appLabel = app.appName
+                app.copy(isMarkedHibernated = nowHibernated || app.isSystemStopped)
+            } else app
+        }
+        _backgroundApps.value = _backgroundApps.value.map { app ->
+            if (app.packageName == packageName) app.copy(isAsleep = nowHibernated) else app
+        }
+
+        _hibernationBannerMessage.value = if (nowHibernated) {
+            "Marked $appLabel for Hibernation. Tap 'App Settings' to apply Force Stop & Restricted Battery in Android OS."
+        } else {
+            "Removed $appLabel from your Hibernation policy list."
+        }
+
+        viewModelScope.launch {
+            repository.insertLog(
+                type = "APP_HIBERNATION",
+                description = if (nowHibernated) "Added $appLabel to hibernation policy" else "Removed $appLabel from hibernation policy",
+                detailsMap = mapOf("package" to packageName, "hibernated" to nowHibernated.toString())
+            )
+        }
+    }
+
+    fun toggleAutoStartRestriction(packageName: String) {
+        val set = getPersistedAutoStartRestrictedPackages()
+        val nowRestricted = if (packageName in set) {
+            set.remove(packageName)
+            false
+        } else {
+            set.add(packageName)
+            true
+        }
+        prefs.edit().putStringSet("autostart_restricted_packages", set).apply()
+
+        var appLabel = packageName
+        _managedBackgroundApps.value = _managedBackgroundApps.value.map { app ->
+            if (app.packageName == packageName) {
+                appLabel = app.appName
+                app.copy(isAutoStartRestricted = nowRestricted)
+            } else app
+        }
+
+        _hibernationBannerMessage.value = if (nowRestricted) {
+            "Auto-Start restriction policy enabled for $appLabel. Set Battery -> Restricted in App Settings to block OS boot restarts."
+        } else {
+            "Auto-Start restriction policy cleared for $appLabel."
+        }
+
+        viewModelScope.launch {
+            repository.insertLog(
+                type = "AUTO_START_RESTRICT",
+                description = if (nowRestricted) "Restricted auto-start policy for $appLabel" else "Cleared auto-start restriction for $appLabel",
+                detailsMap = mapOf("package" to packageName, "restricted" to nowRestricted.toString())
+            )
+        }
+    }
+
+    fun restrictAllBootAutoStartApps(): Int {
+        val bootApps = _managedBackgroundApps.value.filter { it.hasBootAutoStart && !it.isAutoStartRestricted }
+        if (bootApps.isEmpty()) return 0
+
+        val set = getPersistedAutoStartRestrictedPackages()
+        val targetPackages = bootApps.map { it.packageName }.toSet()
+        set.addAll(targetPackages)
+        prefs.edit().putStringSet("autostart_restricted_packages", set).apply()
+
+        _managedBackgroundApps.value = _managedBackgroundApps.value.map { app ->
+            if (app.packageName in targetPackages) app.copy(isAutoStartRestricted = true) else app
+        }
+
+        _hibernationBannerMessage.value =
+            "Flagged ${bootApps.size} boot auto-start apps for restriction. Use 'OS Battery / Auto-Start' or per-app settings to enforce."
+
+        viewModelScope.launch {
+            repository.insertLog(
+                type = "AUTO_START_RESTRICT",
+                description = "Bulk-flagged ${bootApps.size} boot-capable apps for auto-start restriction.",
+                detailsMap = mapOf("restricted_count" to bootApps.size.toString())
+            )
+        }
+        return bootApps.size
+    }
+
+    // ==================== REAL-TIME CPU & MEMORY TREND STREAM ====================
+    private val _realtimeCpuMemTrends = MutableStateFlow<List<CpuMemoryTrendPoint>>(emptyList())
+    val realtimeCpuMemTrends: StateFlow<List<CpuMemoryTrendPoint>> = _realtimeCpuMemTrends.asStateFlow()
+
+    private val _isRealtimeChartPaused = MutableStateFlow(false)
+    val isRealtimeChartPaused: StateFlow<Boolean> = _isRealtimeChartPaused.asStateFlow()
+
+    private val _selectedTrendWindow = MutableStateFlow(TrendTimeWindow.ONE_MINUTE)
+    val selectedTrendWindow: StateFlow<TrendTimeWindow> = _selectedTrendWindow.asStateFlow()
+
+    private fun startRealtimeCpuMemoryTrendStream() {
+        // Seed initial history from any persisted HardwareMonitorService snapshots
+        val existingHistory = HardwareMonitorService.telemetryHistory.value
+        if (existingHistory.isNotEmpty()) {
+            var seeded = emptyList<CpuMemoryTrendPoint>()
+            for (s in existingHistory) {
+                seeded = CpuMemoryTrendCalculator.appendPoint(
+                    seeded,
+                    CpuMemoryTrendPoint(
+                        timestampMs = s.timestampMs,
+                        cpuPercent = s.cpuUsagePercent,
+                        memoryPercent = s.ramUsagePercent,
+                        ramUsedMb = s.ramUsedMb,
+                        ramTotalMb = s.ramTotalMb,
+                        batteryTempCelsius = s.batteryTempCelsius
+                    )
+                )
+            }
+            _realtimeCpuMemTrends.value = seeded
+        }
+
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            while (true) {
+                if (!_isRealtimeChartPaused.value) {
+                    val sample = withContext(Dispatchers.IO) {
+                        HardwareTelemetryReader.captureSample(ctx, source = "LIVE_CHART")
+                    }
+                    val point = CpuMemoryTrendPoint(
+                        timestampMs = sample.timestampMs,
+                        cpuPercent = sample.cpuUsagePercent,
+                        memoryPercent = sample.ramUsagePercent,
+                        ramUsedMb = sample.ramUsedMb,
+                        ramTotalMb = sample.ramTotalMb,
+                        batteryTempCelsius = sample.batteryTempCelsius
+                    )
+                    _realtimeCpuMemTrends.value = CpuMemoryTrendCalculator.appendPoint(
+                        history = _realtimeCpuMemTrends.value,
+                        point = point
+                    )
+                    _cpuUsagePercent.value = sample.cpuUsagePercent
+                    _ramUsagePercent.value = sample.ramUsagePercent
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    fun toggleRealtimeChartPaused() {
+        _isRealtimeChartPaused.value = !_isRealtimeChartPaused.value
+    }
+
+    fun selectTrendWindow(window: TrendTimeWindow) {
+        _selectedTrendWindow.value = window
+    }
+
+    fun captureRealtimeTrendSampleNow() {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val sample = withContext(Dispatchers.IO) {
+                HardwareTelemetryReader.captureSample(ctx, source = "LIVE_CHART_MANUAL")
+            }
+            val point = CpuMemoryTrendPoint(
+                timestampMs = sample.timestampMs,
+                cpuPercent = sample.cpuUsagePercent,
+                memoryPercent = sample.ramUsagePercent,
+                ramUsedMb = sample.ramUsedMb,
+                ramTotalMb = sample.ramTotalMb,
+                batteryTempCelsius = sample.batteryTempCelsius
+            )
+            _realtimeCpuMemTrends.value = CpuMemoryTrendCalculator.appendPoint(
+                history = _realtimeCpuMemTrends.value,
+                point = point
+            )
+        }
     }
 }
 

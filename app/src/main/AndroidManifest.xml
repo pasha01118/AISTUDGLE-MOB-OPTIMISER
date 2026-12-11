@@ -22,6 +22,12 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication">
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -40,7 +46,6 @@
             android:label="3G Live Battery Saver">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.example.widget.ACTION_TOGGLE_SAVER" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
@@ -53,7 +58,6 @@
             android:label="Real-Time CPU Monitor">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.example.widget.ACTION_REFRESH_CPU" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

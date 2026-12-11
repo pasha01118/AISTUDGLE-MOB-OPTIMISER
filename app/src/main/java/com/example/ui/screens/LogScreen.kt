@@ -72,7 +72,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.ActivityLog
 import com.example.data.model.BackupSnapshot
+import com.example.ui.components.CloudLogsSyncCard
 import com.example.util.HardwareReportExporter
+import com.example.viewmodel.CloudSyncViewModel
 import com.example.viewmodel.OptimiserViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -82,6 +84,7 @@ import java.util.Locale
 @Composable
 fun LogScreen(
     viewModel: OptimiserViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -148,6 +151,16 @@ fun LogScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = activeSubTextColor
             )
+        }
+
+        if (cloudSyncViewModel != null) {
+            item {
+                CloudLogsSyncCard(
+                    cloudSyncViewModel = cloudSyncViewModel,
+                    localLogs = logs,
+                    isHighContrast = isHighContrast
+                )
+            }
         }
 
         // --- Filter Panel Card ---

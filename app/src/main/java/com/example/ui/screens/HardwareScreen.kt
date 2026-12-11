@@ -42,18 +42,24 @@ import com.example.ui.components.HardwareLottieThresholdStrip
 import com.example.ui.components.HardwareMetricType
 import com.example.ui.components.HardwareThresholdLottieIcon
 import com.example.ui.components.PermissionManagerPanel
+import com.example.ui.components.RealtimeCpuMemoryTrendChart
 import com.example.util.HardwareReportExporter
 import com.example.viewmodel.OptimiserViewModel
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import kotlinx.coroutines.delay
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.worker.HardwareTelemetryReader
+import java.io.File
 import java.text.DecimalFormat
 import java.util.Locale
-import kotlin.random.Random
 
 @Composable
 fun HardwareScreen(
@@ -153,7 +159,11 @@ fun HardwareScreen(
                 "Device" -> DeviceView(isHighContrast = isHighContrast)
                 "System" -> SystemView(isHighContrast = isHighContrast)
                 "CPU" -> CpuView(isHighContrast = isHighContrast)
-                "Battery" -> BatteryView(viewModel = viewModel, isHighContrast = isHighContrast)
+                "Battery" -> BatteryHealthDashboardScreen(
+                    viewModel = viewModel,
+                    onBack = null,
+                    modifier = Modifier.fillMaxSize()
+                )
                 "Sensors" -> SensorsView(isHighContrast = isHighContrast)
                 "Apps" -> AppsDiagnosticView(isHighContrast = isHighContrast)
                 "Tests" -> DiagnosticTestsView(isHighContrast = isHighContrast)
@@ -223,49 +233,52 @@ fun DashboardView(
 ) {
     val scrollState = rememberScrollState()
     
-    val isCpuOverclocked by viewModel.isCpuOverclocked.collectAsState()
+    val context = LocalContext.current
     val batteryInfo by viewModel.batteryInfo.collectAsState()
+    val storageInfo by viewModel.storageInfo.collectAsState()
     val hardware7DayTrends by viewModel.hardware7DayTrends.collectAsState()
     val isExportingCsv by viewModel.isExportingCsv.collectAsState()
     val isExportingPdf by viewModel.isExportingPdf.collectAsState()
     val lastReportExport by viewModel.lastReportExport.collectAsState()
-    
-    // System simulated metrics
-    var coreFreqs by remember(isCpuOverclocked) { 
-        val baseList = if (isCpuOverclocked) {
-            List(8) { Random.nextInt(2350, 2500) }
-        } else {
-            List(8) { Random.nextInt(400, 2500) }
-        }
-        mutableStateOf(baseList)
+
+    val coreCount = remember { Runtime.getRuntime().availableProcessors().coerceIn(1, 16) }
+    var coreFreqs by remember { mutableStateOf(List(coreCount) { 0 }) }
+    var ramPct by remember { mutableStateOf(0f) }
+    var ramUsedMb by remember { mutableStateOf(0L) }
+    var ramTotalMb by remember { mutableStateOf(0L) }
+    val storagePct = if (storageInfo.totalMB > 0) {
+        ((storageInfo.usedMB.toFloat() / storageInfo.totalMB.toFloat()) * 100f).coerceIn(0f, 100f)
+    } else {
+        0f
     }
-    var ramPct by remember { mutableStateOf(58f) }
-    var storagePct by remember { mutableStateOf(93f) }
 
-    // Rolling history for Recharts simulation
-    var cpuHistory by remember { mutableStateOf(List(10) { 20f + Random.nextInt(10, 30) }) }
-    var ramHistory by remember { mutableStateOf(List(10) { 45f + Random.nextInt(5, 12) }) }
+    var cpuHistory by remember { mutableStateOf(List(10) { 0f }) }
+    var ramHistory by remember { mutableStateOf(List(10) { 0f }) }
 
-    // Fluctuating stats simulating active background load
-    LaunchedEffect(isCpuOverclocked) {
+    // Poll real device telemetry via HardwareTelemetryReader and readable cpufreq sysfs nodes
+    LaunchedEffect(Unit) {
         while (true) {
-            delay(1500)
-            coreFreqs = coreFreqs.map { 
-                if (isCpuOverclocked) {
-                    Random.nextInt(2350, 2500)
-                } else {
-                    val delta = Random.nextInt(-150, 150)
-                    (it + delta).coerceIn(400, 2500)
+            val sample = HardwareTelemetryReader.captureSample(context, source = "HARDWARE_TAB")
+            val realFreqs = List(coreCount) { coreIdx ->
+                try {
+                    val f = File("/sys/devices/system/cpu/cpu$coreIdx/cpufreq/scaling_cur_freq")
+                    if (f.canRead()) {
+                        ((f.readText().trim().toLongOrNull() ?: 0L) / 1000L).toInt()
+                    } else 0
+                } catch (_: Exception) {
+                    0
                 }
             }
-            ramPct = (58f + Random.nextFloat() * 3f).coerceIn(40f, 95f)
-            
-            val cpuAvgFreq = coreFreqs.average().toFloat()
-            val cpuPctSim = ((cpuAvgFreq / 2500f) * 100f).coerceIn(10f, 100f)
-            
-            cpuHistory = (cpuHistory + cpuPctSim).takeLast(10)
+            coreFreqs = realFreqs
+            ramPct = sample.ramUsagePercent.coerceIn(0f, 100f)
+            ramUsedMb = sample.ramUsedMb
+            ramTotalMb = sample.ramTotalMb
+
+            val avgReadableMhz = realFreqs.filter { it > 0 }.let { if (it.isNotEmpty()) it.average().toInt() else 0 }
+            cpuHistory = (cpuHistory + sample.cpuUsagePercent).takeLast(10)
             ramHistory = (ramHistory + ramPct).takeLast(10)
-            viewModel.updateLiveCpuTelemetry(cpuPctSim, cpuAvgFreq.toInt())
+            viewModel.updateLiveCpuTelemetry(sample.cpuUsagePercent, avgReadableMhz)
+            delay(2000)
         }
     }
 
@@ -392,15 +405,22 @@ fun DashboardView(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("RAM Gauge", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = textPrimary)
                                 }
-                                Text("7.25 GB Total System", fontSize = 10.sp, color = Color.LightGray)
-                                Text("${(7423 * ramPct / 100).toInt()} MB Used | ${(7423 * (1 - ramPct/100)).toInt()} MB Free", fontSize = 10.sp, color = textAccent)
+                                val ramFreeMb = (ramTotalMb - ramUsedMb).coerceAtLeast(0L)
+                                val totalGbText = if (ramTotalMb > 0L) {
+                                    String.format(Locale.US, "%.2f GB Total System", ramTotalMb / 1024f)
+                                } else {
+                                    "Reading System RAM..."
+                                }
+                                Text(totalGbText, fontSize = 10.sp, color = Color.LightGray)
+                                Text("$ramUsedMb MB Used | $ramFreeMb MB Free", fontSize = 10.sp, color = textAccent)
                             }
                         }
                     }
 
+                    val ramFreeEndMb = (ramTotalMb - ramUsedMb).coerceAtLeast(0L)
                     Column(horizontalAlignment = Alignment.End) {
-                        Text("4459 MB used", fontSize = 10.sp, color = Color.White)
-                        Text("2964 MB free", fontSize = 10.sp, color = textAccent)
+                        Text("$ramUsedMb MB used", fontSize = 10.sp, color = Color.White)
+                        Text("$ramFreeEndMb MB free", fontSize = 10.sp, color = textAccent)
                     }
                 }
 
@@ -497,12 +517,18 @@ fun DashboardView(
             }
         }
 
-        // Real-time custom Hardware chart (Recharts Mobile Equivalent)
-        RealtimeHardwareChartCard(
-            cpuHistory = cpuHistory,
-            ramHistory = ramHistory,
-            temperatureCelsius = batteryInfo.temperatureCelsius,
-            isHighContrast = isHighContrast
+        // Real-time Interactive CPU & Memory Trends Visualization
+        val realtimeCpuMemTrends by viewModel.realtimeCpuMemTrends.collectAsState()
+        val isRealtimeChartPaused by viewModel.isRealtimeChartPaused.collectAsState()
+        val selectedTrendWindow by viewModel.selectedTrendWindow.collectAsState()
+        RealtimeCpuMemoryTrendChart(
+            allPoints = realtimeCpuMemTrends,
+            selectedWindow = selectedTrendWindow,
+            isPaused = isRealtimeChartPaused,
+            isHighContrast = isHighContrast,
+            onSelectWindow = { viewModel.selectTrendWindow(it) },
+            onTogglePause = { viewModel.toggleRealtimeChartPaused() },
+            onCaptureNow = { viewModel.captureRealtimeTrendSampleNow() }
         )
 
         // 7-Day Hardware Performance Trends & Bottleneck Analytics
@@ -1168,38 +1194,54 @@ fun BatteryView(viewModel: OptimiserViewModel, isHighContrast: Boolean) {
     }
 }
 
-// ==================== 6. SENSORS VIEW (Live Interactive values!) ====================
+// ==================== 6. SENSORS VIEW (Real Android SensorManager Telemetry) ====================
 @Composable
 fun SensorsView(isHighContrast: Boolean) {
-    // Highly interactive live sensory nodes with LaunchedEffect loops
-    var accValues by remember { mutableStateOf(Triple(0.24f, 9.81f, -1.45f)) }
-    var magValues by remember { mutableStateOf(Triple(18.2f, -24.5f, -35.1f)) }
-    var gyroValues by remember { mutableStateOf(Triple(0.01f, -0.02f, 0.00f)) }
-    var lightVal by remember { mutableStateOf(42.5f) }
-    var stepsCount by remember { mutableStateOf(8415) }
+    val context = LocalContext.current
+    val sensorManager = remember(context) {
+        context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(100)
-            accValues = Triple(
-                0.24f + Random.nextFloat() * 0.1f - 0.05f,
-                9.81f + Random.nextFloat() * 0.05f - 0.025f,
-                -1.45f + Random.nextFloat() * 0.12f - 0.06f
-            )
-            magValues = Triple(
-                18.2f + Random.nextFloat() * 1.5f - 0.75f,
-                -24.5f + Random.nextFloat() * 1.8f - 0.9f,
-                -35.1f + Random.nextFloat() * 2.2f - 1.1f
-            )
-            gyroValues = Triple(
-                Random.nextFloat() * 0.06f - 0.03f,
-                Random.nextFloat() * 0.06f - 0.03f,
-                Random.nextFloat() * 0.04f - 0.02f
-            )
-            lightVal = (lightVal + Random.nextFloat() * 2f - 1f).coerceIn(10f, 1500f)
-            if (Random.nextInt(10) > 8) {
-                stepsCount += 1
+    val accSensor = remember(sensorManager) { sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }
+    val magSensor = remember(sensorManager) { sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) }
+    val gyroSensor = remember(sensorManager) { sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) }
+    val lightSensor = remember(sensorManager) { sensorManager?.getDefaultSensor(Sensor.TYPE_LIGHT) }
+
+    var accValues by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+    var magValues by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+    var gyroValues by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+    var lightVal by remember { mutableStateOf<Float?>(null) }
+
+    DisposableEffect(sensorManager) {
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent?) {
+                if (event == null) return
+                when (event.sensor.type) {
+                    Sensor.TYPE_ACCELEROMETER -> if (event.values.size >= 3) {
+                        accValues = Triple(event.values[0], event.values[1], event.values[2])
+                    }
+                    Sensor.TYPE_MAGNETIC_FIELD -> if (event.values.size >= 3) {
+                        magValues = Triple(event.values[0], event.values[1], event.values[2])
+                    }
+                    Sensor.TYPE_GYROSCOPE -> if (event.values.size >= 3) {
+                        gyroValues = Triple(event.values[0], event.values[1], event.values[2])
+                    }
+                    Sensor.TYPE_LIGHT -> if (event.values.isNotEmpty()) {
+                        lightVal = event.values[0]
+                    }
+                }
             }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        accSensor?.let { sensorManager?.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        magSensor?.let { sensorManager?.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        gyroSensor?.let { sensorManager?.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        lightSensor?.let { sensorManager?.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+
+        onDispose {
+            sensorManager?.unregisterListener(listener)
         }
     }
 
@@ -1215,7 +1257,7 @@ fun SensorsView(isHighContrast: Boolean) {
     ) {
         item {
             Text(
-                text = "REAL-TIME LIVE SENSOR TELEMETRY",
+                text = "REAL-TIME ANDROID SENSOR TELEMETRY",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.ExtraBold,
                 fontFamily = FontFamily.Monospace,
@@ -1224,15 +1266,19 @@ fun SensorsView(isHighContrast: Boolean) {
             )
         }
 
-        // 1. Accelerometer Card
         item {
+            val accOutput = when {
+                accSensor == null -> "Hardware sensor unavailable on this device"
+                accValues == null -> "Awaiting live SensorManager event…"
+                else -> "X: ${String.format(Locale.US, "%.3f", accValues!!.first)}   Y: ${String.format(Locale.US, "%.3f", accValues!!.second)}   Z: ${String.format(Locale.US, "%.3f", accValues!!.third)}"
+            }
             SensorLiveCard(
                 name = "ACCELEROMETER",
-                sensorId = "icm4n607_acc",
-                vendor = "iven_sense",
-                power = "0.001mA",
+                sensorId = accSensor?.name ?: "Not present",
+                vendor = accSensor?.vendor ?: "N/A",
+                power = accSensor?.let { String.format(Locale.US, "%.2f mA", it.power) } ?: "N/A",
                 valueLabel = "Vector m/s²:",
-                output = "X: ${String.format(Locale.US, "%.3f", accValues.first)}   Y: ${String.format(Locale.US, "%.3f", accValues.second)}   Z: ${String.format(Locale.US, "%.3f", accValues.third)}",
+                output = accOutput,
                 isHighContrast = isHighContrast,
                 accentColor = textAccent,
                 itemBg = cardBg,
@@ -1240,15 +1286,19 @@ fun SensorsView(isHighContrast: Boolean) {
             )
         }
 
-        // 2. Magnetic Field Card
         item {
+            val magOutput = when {
+                magSensor == null -> "Hardware sensor unavailable on this device"
+                magValues == null -> "Awaiting live SensorManager event…"
+                else -> "X: ${String.format(Locale.US, "%.1f", magValues!!.first)}   Y: ${String.format(Locale.US, "%.1f", magValues!!.second)}   Z: ${String.format(Locale.US, "%.1f", magValues!!.third)}"
+            }
             SensorLiveCard(
                 name = "MAGNETIC FIELD",
-                sensorId = "qmc6308",
-                vendor = "qst",
-                power = "0.001mA",
+                sensorId = magSensor?.name ?: "Not present",
+                vendor = magSensor?.vendor ?: "N/A",
+                power = magSensor?.let { String.format(Locale.US, "%.2f mA", it.power) } ?: "N/A",
                 valueLabel = "Fields (μT):",
-                output = "X: ${String.format(Locale.US, "%.1f", magValues.first)}   Y: ${String.format(Locale.US, "%.1f", magValues.second)}   Z: ${String.format(Locale.US, "%.1f", magValues.third)}",
+                output = magOutput,
                 isHighContrast = isHighContrast,
                 accentColor = textAccent,
                 itemBg = cardBg,
@@ -1256,15 +1306,19 @@ fun SensorsView(isHighContrast: Boolean) {
             )
         }
 
-        // 3. Gyroscope Card
         item {
+            val gyroOutput = when {
+                gyroSensor == null -> "Hardware sensor unavailable on this device"
+                gyroValues == null -> "Awaiting live SensorManager event…"
+                else -> "X: ${String.format(Locale.US, "%.3f", gyroValues!!.first)}   Y: ${String.format(Locale.US, "%.3f", gyroValues!!.second)}   Z: ${String.format(Locale.US, "%.3f", gyroValues!!.third)}"
+            }
             SensorLiveCard(
                 name = "GYROSCOPE",
-                sensorId = "icm4n607_gyro",
-                vendor = "iven_sense",
-                power = "0.001mA",
+                sensorId = gyroSensor?.name ?: "Not present",
+                vendor = gyroSensor?.vendor ?: "N/A",
+                power = gyroSensor?.let { String.format(Locale.US, "%.2f mA", it.power) } ?: "N/A",
                 valueLabel = "Rotational Speed (rad/s):",
-                output = "X: ${String.format(Locale.US, "%.3f", gyroValues.first)}   Y: ${String.format(Locale.US, "%.3f", gyroValues.second)}   Z: ${String.format(Locale.US, "%.3f", gyroValues.third)}",
+                output = gyroOutput,
                 isHighContrast = isHighContrast,
                 accentColor = textAccent,
                 itemBg = cardBg,
@@ -1272,31 +1326,19 @@ fun SensorsView(isHighContrast: Boolean) {
             )
         }
 
-        // 4. Ambient Light Card
         item {
+            val lightOutput = when {
+                lightSensor == null -> "Hardware sensor unavailable on this device"
+                lightVal == null -> "Awaiting live SensorManager event…"
+                else -> "${String.format(Locale.US, "%.1f", lightVal!!)} lx"
+            }
             SensorLiveCard(
-                name = "LIGHT FLUX SENSOR",
-                sensorId = "ltr569_als",
-                vendor = "liteOn",
-                power = "0.001mA",
+                name = "AMBIENT LIGHT SENSOR",
+                sensorId = lightSensor?.name ?: "Not present",
+                vendor = lightSensor?.vendor ?: "N/A",
+                power = lightSensor?.let { String.format(Locale.US, "%.2f mA", it.power) } ?: "N/A",
                 valueLabel = "Lux Intensity:",
-                output = "${String.format(Locale.US, "%.1f", lightVal)} lx (Flux)",
-                isHighContrast = isHighContrast,
-                accentColor = textAccent,
-                itemBg = cardBg,
-                itemBorder = cardBorder
-            )
-        }
-
-        // 5. Step Detector Card
-        item {
-            SensorLiveCard(
-                name = "STEP COUNTER INDICATOR",
-                sensorId = "step_count",
-                vendor = "mtk",
-                power = "0.001mA",
-                valueLabel = "Pedometer Records:",
-                output = "$stepsCount cumulative steps",
+                output = lightOutput,
                 isHighContrast = isHighContrast,
                 accentColor = textAccent,
                 itemBg = cardBg,
@@ -1384,18 +1426,35 @@ data class HardwareAppSpec(
 
 @Composable
 fun AppsDiagnosticView(isHighContrast: Boolean) {
-    val mockApps = listOf(
-        HardwareAppSpec("Admin Services", "com.google.android.apps.enterprise.cpanel", 36, true, "Encrypted / Verified"),
-        HardwareAppSpec("MetaMask", "io.metamask", 35, true, "Sandbox Sandbox Verified"),
-        HardwareAppSpec("SwiftKey Keyboard", "com.touchtype.swiftkey", 36, true, "Input Connection OK"),
-        HardwareAppSpec("Mimo Developer", "com.getmimo", 36, true, "Local Compilation Secure"),
-        HardwareAppSpec("MiniMax Machine", "com.minimax.ai", 35, true, "AI Isolation Sandbox"),
-        HardwareAppSpec("Airtel Network Support", "com.myairtelapp", 35, true, "Verified Telecom Access"),
-        HardwareAppSpec("AhaTik Downloader", "tiktok.video.downloader.nowatermark", 35, true, "Inspected (No Adware)")
-    )
+    val context = LocalContext.current
+    val installedApps = remember(context) {
+        try {
+            val pm = context.packageManager
+            val launcherIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+                addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(launcherIntent, 0)
+            resolved
+                .mapNotNull { info ->
+                    val appInfo = info.activityInfo?.applicationInfo ?: return@mapNotNull null
+                    val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: appInfo.packageName
+                    val isSystem = (appInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+                    HardwareAppSpec(
+                        name = label,
+                        packageName = appInfo.packageName,
+                        targetApi = appInfo.targetSdkVersion,
+                        is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty(),
+                        securityLevel = if (isSystem) "System App" else "User App (Sandboxed)"
+                    )
+                }
+                .distinctBy { it.packageName }
+                .sortedBy { it.name.lowercase(Locale.US) }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     var appsScanResult by remember { mutableStateOf<String?>(null) }
-    var isAppsScanning by remember { mutableStateOf(false) }
 
     val accentColor = if (isHighContrast) Color.Yellow else Color(0xFF00E676)
     val cardBg = if (isHighContrast) Color.Black else Color(0xFF0F0F14)
@@ -1412,38 +1471,22 @@ fun AppsDiagnosticView(isHighContrast: Boolean) {
                 colors = CardDefaults.cardColors(containerColor = cardBg)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Installed Packages Inspection", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                    Text("Verify target API levels and isolated sandbox bounds", fontSize = 9.sp, color = Color.Gray)
+                    Text("Installed Launcher Packages (${installedApps.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Reads actual launcher-visible apps via Android PackageManager (respects Android 11+ package visibility).", fontSize = 9.sp, color = Color.Gray)
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         onClick = {
-                            isAppsScanning = true
-                            appsScanResult = null
+                            val outdatedCount = installedApps.count { it.targetApi < 33 }
+                            appsScanResult = "Inspected ${installedApps.size} visible launcher packages via PackageManager. " +
+                                "$outdatedCount target API < 33. Note: deep malware or runtime memory inspection requires OS-level privileges unavailable to standard apps."
                         },
-                        modifier = Modifier.fillMaxWidth().height(40.dp).testTag("apps_sec_scan_btn"),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("apps_sec_scan_btn"),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primary,
                             contentColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onPrimary
                         )
                     ) {
-                        Text("ANALYZE SENSITIVE PACKAGES", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-        }
-
-        if (isAppsScanning) {
-            item {
-                LaunchedEffect(Unit) {
-                    delay(1500)
-                    isAppsScanning = false
-                    appsScanResult = "✅ All 7 sensitive packaging processes were evaluated. Standard 64-bit bounds are strictly verified. Sandbox constraints: ACTIVE. 0 vulnerabilities or package leaks discovered!"
-                }
-                Box(modifier = Modifier.fillMaxWidth().height(100.dp), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = accentColor)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Auditing package target flags...", fontSize = 10.sp, color = Color.Gray)
+                        Text("INSPECT VISIBLE PACKAGES", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1463,38 +1506,48 @@ fun AppsDiagnosticView(isHighContrast: Boolean) {
             }
         }
 
-        items(mockApps) { app ->
-            Card(
-                modifier = Modifier.fillMaxWidth().border(1.dp, Color.White.copy(alpha = 0.05f), RoundedCornerShape(8.dp)),
-                colors = CardDefaults.cardColors(containerColor = cardBg)
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+        if (installedApps.isEmpty()) {
+            item {
+                Text(
+                    text = "No launcher-visible packages returned by PackageManager.",
+                    fontSize = 11.sp,
+                    color = Color.Gray
+                )
+            }
+        } else {
+            items(installedApps) { app ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().border(1.dp, Color.White.copy(alpha = 0.05f), RoundedCornerShape(8.dp)),
+                    colors = CardDefaults.cardColors(containerColor = cardBg)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(app.name, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                        Text(app.packageName, fontSize = 9.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("API Flag: ${app.targetApi}", fontSize = 8.sp, color = accentColor)
-                            Text("|", fontSize = 8.sp, color = Color.DarkGray)
-                            Text("Scope: ${app.securityLevel}", fontSize = 8.sp, color = Color.LightGray)
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .background(Color(0xFF16161F), RoundedCornerShape(4.dp))
-                            .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = if (app.is64Bit) "64-BIT" else "32-BIT",
-                            fontSize = 8.sp,
-                            color = accentColor,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(app.name, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text(app.packageName, fontSize = 9.sp, color = Color.Gray, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Target SDK: ${app.targetApi}", fontSize = 8.sp, color = accentColor)
+                                Text("|", fontSize = 8.sp, color = Color.DarkGray)
+                                Text(app.securityLevel, fontSize = 8.sp, color = Color.LightGray)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0xFF16161F), RoundedCornerShape(4.dp))
+                                .border(1.dp, accentColor.copy(alpha = 0.5f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "API ${app.targetApi}",
+                                fontSize = 8.sp,
+                                color = accentColor,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
             }

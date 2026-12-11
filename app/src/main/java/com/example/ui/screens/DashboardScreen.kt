@@ -24,7 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeviceThermostat
 import androidx.compose.material.icons.filled.Done
@@ -60,6 +62,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.graphics.Path
@@ -99,6 +102,8 @@ import com.example.ui.components.DetailedBatteryHealthPanel
 import com.example.ui.components.DynamicPowerProfileSuggestionBanner
 import com.example.ui.components.Live3GBatteryWidgetCard
 import com.example.ui.components.PermissionManagerPanel
+import com.example.ui.components.RealtimeCpuMemoryTrendChart
+import com.example.worker.HardwareTelemetryReader
 import com.example.worker.JunkCleanupPrefs
 import com.example.worker.JunkCleanupScheduler
 import java.text.SimpleDateFormat
@@ -109,6 +114,9 @@ import java.util.Locale
 fun DashboardScreen(
     viewModel: OptimiserViewModel,
     onNavigateToLogs: () -> Unit = {},
+    onNavigateToBatteryHealth: () -> Unit = {},
+    onNavigateToDeepScan: () -> Unit = {},
+    onNavigateToAppHibernation: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val storage by viewModel.storageInfo.collectAsState()
@@ -126,6 +134,9 @@ fun DashboardScreen(
     val auditResult by viewModel.auditResult.collectAsState()
     val isAuditing by viewModel.isAuditing.collectAsState()
     val logs by viewModel.activityLogs.collectAsState()
+    val realtimeCpuMemTrends by viewModel.realtimeCpuMemTrends.collectAsState()
+    val isRealtimeChartPaused by viewModel.isRealtimeChartPaused.collectAsState()
+    val selectedTrendWindow by viewModel.selectedTrendWindow.collectAsState()
 
     // Persisted safe manual junk checkboxes & daily WorkManager schedule
     val tickSysCache by viewModel.tickSysCache.collectAsState()
@@ -187,14 +198,100 @@ fun DashboardScreen(
                     )
                 }
                 
-                IconButton(
-                    onClick = { viewModel.toggleDarkTheme() },
-                    modifier = Modifier.testTag("theme_toggle_button")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onNavigateToBatteryHealth,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("open_battery_dashboard_icon_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BatteryChargingFull,
+                            contentDescription = "Open Battery Health Dashboard",
+                            tint = if (isHighContrast) Color.Yellow else Color(0xFF00E676)
+                        )
+                    }
+                    IconButton(
+                        onClick = { viewModel.toggleDarkTheme() },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("theme_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = "Toggle Dark/Light Mode",
+                            tint = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+
+        // Live Battery Health & WorkManager HardwareMonitorService Quick-Launch Banner
+        item {
+            val liveTelemetry by viewModel.hardwareTelemetrySample.collectAsState()
+            val etaLabel = remember(liveTelemetry.estimatedRemainingTimeMs, liveTelemetry.remainingTimeIsUntilFull) {
+                HardwareTelemetryReader.formatDurationReadable(
+                    liveTelemetry.estimatedRemainingTimeMs,
+                    liveTelemetry.remainingTimeIsUntilFull
+                )
+            }
+            val bannerAccent = if (isHighContrast) Color.Yellow else if (liveTelemetry.isCharging) Color(0xFF00E676) else Color(0xFF00E5FF)
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .border(1.dp, bannerAccent.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                    .clickable(onClick = onNavigateToBatteryHealth)
+                    .testTag("dashboard_battery_health_banner"),
+                colors = CardDefaults.cardColors(containerColor = activeCardBgColor),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(bannerAccent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.BatteryChargingFull,
+                                contentDescription = "Battery Health Dashboard",
+                                tint = bannerAccent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "BATTERY HEALTH • ${liveTelemetry.batteryCapacityPercent}% (${liveTelemetry.chargingStatusLabel})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFamily = FontFamily.Monospace,
+                                color = activeTextColor
+                            )
+                            Text(
+                                text = "$etaLabel • CPU ${liveTelemetry.cpuUsagePercent.toInt()}% • RAM ${liveTelemetry.ramUsagePercent.toInt()}% • ${String.format(Locale.US, "%.1f", liveTelemetry.batteryTempCelsius)}°C",
+                                fontSize = 10.sp,
+                                color = activeSubTextColor
+                            )
+                        }
+                    }
                     Icon(
-                        imageVector = if (isDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                        contentDescription = "Toggle Dark/Light Mode",
-                        tint = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primary
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "Open Battery Health Dashboard",
+                        tint = bannerAccent
                     )
                 }
             }
@@ -444,8 +541,87 @@ fun DashboardScreen(
                             Text("Deep Clean", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Dedicated Deep Scan & App Hibernation Launch Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                performActionHaptic(isConfirm = false)
+                                onNavigateToDeepScan()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isHighContrast) Color.Yellow else MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onSecondaryContainer
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("dashboard_open_deep_scan_button"),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CleaningServices,
+                                contentDescription = "Open Deep Scan",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "DEEP SCAN",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                performActionHaptic(isConfirm = false)
+                                onNavigateToAppHibernation()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isHighContrast) Color.Cyan else MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onTertiaryContainer
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("dashboard_open_hibernation_button"),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bedtime,
+                                contentDescription = "Open App Hibernation and Auto-Start Restrictor",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "HIBERNATE & AUTO-START",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
                 }
             }
+        }
+
+        // REAL-TIME CPU & MEMORY TRENDS VISUALIZATION
+        item {
+            RealtimeCpuMemoryTrendChart(
+                allPoints = realtimeCpuMemTrends,
+                selectedWindow = selectedTrendWindow,
+                isPaused = isRealtimeChartPaused,
+                isHighContrast = isHighContrast,
+                onSelectWindow = { viewModel.selectTrendWindow(it) },
+                onTogglePause = { viewModel.toggleRealtimeChartPaused() },
+                onCaptureNow = { viewModel.captureRealtimeTrendSampleNow() }
+            )
         }
 
         // FUTURISTIC 3G LIVE BATTERY & QUICK SAVER WIDGET
