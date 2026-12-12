@@ -96,4 +96,19 @@
     <string name="realtime_trends_pause">Pause live chart stream</string>
     <string name="realtime_trends_resume">Resume live chart stream</string>
     <string name="realtime_trends_capture">Capture live sample now</string>
+    <string name="junk_scanner_title">JUNK FILE SCANNER</string>
+    <string name="junk_scanner_subtitle">Residual App Cache &amp; Temporary File Cleaner</string>
+    <string name="junk_scanner_back">Back to dashboard</string>
+    <string name="junk_scanner_rescan">Scan for junk files again</string>
+    <string name="junk_scanner_scan_app_cta">Scan App Cache</string>
+    <string name="junk_scanner_scan_folder_cta">Scan Folder (SAF)</string>
+    <string name="junk_scanner_clean_cta">Clean Junk</string>
+    <string name="junk_scanner_open_cta">JUNK SCANNER</string>
+    <string name="junk_scanner_empty_title">No Residual Junk Found</string>
+    <string name="junk_scanner_empty_subtitle">Application cache, temporary fragments, logs, and thumbnail caches are clean in this location.</string>
+    <string name="junk_scanner_confirm_title">Confirm Junk File Cleanup</string>
+    <string name="junk_scanner_confirm_action">Clean Permanently</string>
+    <string name="junk_scanner_cancel_action">Cancel</string>
+    <string name="junk_scanner_system_storage_cta">Android Storage Settings</string>
+    <string name="junk_scanner_sandbox_note">Zero broad storage permissions: inspects app-owned cache &amp; temp files directly, or any folder you grant via Android Storage Access Framework. Use Android Storage Settings to clear other apps\' private caches.</string>
 </resources>

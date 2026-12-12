@@ -41,6 +41,12 @@ import com.example.scanner.DeepScanItemType
 import com.example.scanner.DeepScanProgress
 import com.example.scanner.DeepScanReport
 import com.example.scanner.DeviceMemorySnapshot
+import com.example.scanner.JunkAgeFilter
+import com.example.scanner.JunkCategory
+import com.example.scanner.JunkCleanupResult
+import com.example.scanner.JunkFileScannerEngine
+import com.example.scanner.JunkScanProgress
+import com.example.scanner.JunkScanReport
 import com.example.scanner.ManagedBackgroundApp
 import com.example.hardware.CpuMemoryTrendCalculator
 import com.example.hardware.CpuMemoryTrendPoint
@@ -4096,6 +4102,178 @@ Please review this situation and write a self-contained Kotlin/Java lifecycle wo
                 history = _realtimeCpuMemTrends.value,
                 point = point
             )
+        }
+    }
+
+    // ==================== JUNK FILE SCANNER (App Cache, Temp, Logs, Thumbnails) ====================
+    private val _junkScanProgress = MutableStateFlow(JunkScanProgress())
+    val junkScanProgress: StateFlow<JunkScanProgress> = _junkScanProgress.asStateFlow()
+
+    private val _junkScanReport = MutableStateFlow<JunkScanReport?>(null)
+    val junkScanReport: StateFlow<JunkScanReport?> = _junkScanReport.asStateFlow()
+
+    private val _junkCleanupResult = MutableStateFlow<JunkCleanupResult?>(null)
+    val junkCleanupResult: StateFlow<JunkCleanupResult?> = _junkCleanupResult.asStateFlow()
+
+    private val _isJunkScannerCleaning = MutableStateFlow(false)
+    val isJunkScannerCleaning: StateFlow<Boolean> = _isJunkScannerCleaning.asStateFlow()
+
+    private val _selectedJunkTreeUri = MutableStateFlow<Uri?>(null)
+    val selectedJunkTreeUri: StateFlow<Uri?> = _selectedJunkTreeUri.asStateFlow()
+
+    private val _selectedJunkAgeFilter = MutableStateFlow(JunkAgeFilter.ALL)
+    val selectedJunkAgeFilter: StateFlow<JunkAgeFilter> = _selectedJunkAgeFilter.asStateFlow()
+
+    fun runJunkFileScan(
+        externalTreeUri: Uri? = _selectedJunkTreeUri.value,
+        ageFilter: JunkAgeFilter = _selectedJunkAgeFilter.value
+    ) {
+        if (_junkScanProgress.value.isScanning || _isJunkScannerCleaning.value) return
+        _selectedJunkTreeUri.value = externalTreeUri
+        _selectedJunkAgeFilter.value = ageFilter
+        _junkCleanupResult.value = null
+        _junkScanProgress.value = JunkScanProgress(
+            isScanning = true,
+            currentPathLabel = if (externalTreeUri != null) {
+                "Inspecting selected folder…"
+            } else {
+                "Inspecting app cache & temp files…"
+            },
+            progressFraction = 0.05f
+        )
+
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val report = withContext(Dispatchers.IO) {
+                val storageSnapshot = JunkFileScannerEngine.readStorageSpaceSnapshot()
+                if (externalTreeUri != null) {
+                    JunkFileScannerEngine.scanDocumentTree(
+                        context = ctx,
+                        treeUri = externalTreeUri,
+                        ageFilter = ageFilter,
+                        onProgress = { progress -> _junkScanProgress.value = progress }
+                    )
+                } else {
+                    val roots = JunkFileScannerEngine.getAppOwnedScanRoots(ctx)
+                    JunkFileScannerEngine.scanDirectories(
+                        roots = roots,
+                        scopeLabel = "App Cache & Temp Sandbox",
+                        ageFilter = ageFilter,
+                        storageSnapshot = storageSnapshot,
+                        onProgress = { progress -> _junkScanProgress.value = progress }
+                    )
+                }
+            }
+
+            _junkScanReport.value = report
+            _junkScanProgress.value = JunkScanProgress(
+                isScanning = false,
+                scannedDirectories = report.scannedDirectories,
+                scannedFiles = report.scannedFiles,
+                detectedJunkFiles = report.items.size,
+                detectedJunkBytes = report.totalJunkBytes,
+                currentPathLabel = "Scan complete",
+                progressFraction = 1f
+            )
+
+            repository.insertLog(
+                type = "JUNK_SCAN",
+                description = "Junk File Scanner inspected ${report.scannedDirectories} folders & ${report.scannedFiles} files — detected ${report.items.size} junk files (${JunkFileScannerEngine.formatBytesReadable(report.totalJunkBytes)}).",
+                detailsMap = mapOf(
+                    "scope" to report.scannedScopeLabel,
+                    "age_filter" to ageFilter.name,
+                    "junk_files" to report.items.size.toString(),
+                    "junk_bytes" to report.totalJunkBytes.toString(),
+                    "duration_ms" to report.durationMs.toString()
+                )
+            )
+        }
+    }
+
+    fun setJunkAgeFilter(ageFilter: JunkAgeFilter) {
+        if (_selectedJunkAgeFilter.value == ageFilter && _junkScanReport.value != null) return
+        _selectedJunkAgeFilter.value = ageFilter
+        runJunkFileScan(externalTreeUri = _selectedJunkTreeUri.value, ageFilter = ageFilter)
+    }
+
+    fun toggleJunkItemSelection(itemId: String) {
+        val current = _junkScanReport.value ?: return
+        val updated = current.items.map { item ->
+            if (item.id == itemId) item.copy(isSelected = !item.isSelected) else item
+        }
+        _junkScanReport.value = current.copy(items = updated)
+    }
+
+    fun setJunkCategorySelection(category: JunkCategory, selected: Boolean) {
+        val current = _junkScanReport.value ?: return
+        val updated = current.items.map { item ->
+            if (item.category == category) item.copy(isSelected = selected) else item
+        }
+        _junkScanReport.value = current.copy(items = updated)
+    }
+
+    fun selectAllJunkItems(selected: Boolean) {
+        val current = _junkScanReport.value ?: return
+        _junkScanReport.value = current.copy(
+            items = current.items.map { it.copy(isSelected = selected) }
+        )
+    }
+
+    fun cleanSelectedJunkItems(onComplete: (JunkCleanupResult) -> Unit = {}) {
+        val current = _junkScanReport.value ?: return
+        val selectedItems = current.items.filter { it.isSelected }
+        if (selectedItems.isEmpty() || _isJunkScannerCleaning.value) return
+
+        _isJunkScannerCleaning.value = true
+        viewModelScope.launch {
+            val ctx = getApplication<Application>().applicationContext
+            val result = withContext(Dispatchers.IO) {
+                JunkFileScannerEngine.cleanSelectedItems(ctx, selectedItems)
+            }
+
+            // Re-scan the same scope so remaining files and storage metrics are 100% verified on disk
+            val refreshed = withContext(Dispatchers.IO) {
+                val treeUri = _selectedJunkTreeUri.value
+                val ageFilter = _selectedJunkAgeFilter.value
+                val snapshot = JunkFileScannerEngine.readStorageSpaceSnapshot()
+                if (treeUri != null) {
+                    JunkFileScannerEngine.scanDocumentTree(
+                        context = ctx,
+                        treeUri = treeUri,
+                        ageFilter = ageFilter
+                    )
+                } else {
+                    JunkFileScannerEngine.scanDirectories(
+                        roots = JunkFileScannerEngine.getAppOwnedScanRoots(ctx),
+                        scopeLabel = "App Cache & Temp Sandbox",
+                        ageFilter = ageFilter,
+                        storageSnapshot = snapshot
+                    )
+                }
+            }
+
+            _junkScanReport.value = refreshed
+            _junkCleanupResult.value = result
+            _isJunkScannerCleaning.value = false
+            _showJunkNotificationPrompt.value = false
+            _hasNotifiedJunkThreshold = false
+            _optimizerStatusMessage.value =
+                "Junk Scanner cleaned ${result.deletedFilesCount} files (${JunkFileScannerEngine.formatBytesReadable(result.reclaimedBytes)} reclaimed)."
+
+            repository.insertLog(
+                type = "JUNK_SCANNER_CLEAN",
+                description = "Junk File Scanner removed ${result.deletedFilesCount} cache/temp files and pruned ${result.prunedEmptyDirsCount} empty subdirs, reclaiming ${JunkFileScannerEngine.formatBytesReadable(result.reclaimedBytes)}.",
+                detailsMap = mapOf(
+                    "deleted_files" to result.deletedFilesCount.toString(),
+                    "pruned_dirs" to result.prunedEmptyDirsCount.toString(),
+                    "reclaimed_bytes" to result.reclaimedBytes.toString(),
+                    "skipped" to result.skippedCount.toString()
+                )
+            )
+            _storageInfo.value = withContext(Dispatchers.IO) {
+                repository.getDeviceStorageInfo()
+            }
+            onComplete(result)
         }
     }
 }

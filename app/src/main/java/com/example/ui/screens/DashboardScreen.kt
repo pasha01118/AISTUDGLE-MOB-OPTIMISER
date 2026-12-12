@@ -116,6 +116,7 @@ fun DashboardScreen(
     onNavigateToLogs: () -> Unit = {},
     onNavigateToBatteryHealth: () -> Unit = {},
     onNavigateToDeepScan: () -> Unit = {},
+    onNavigateToJunkScanner: () -> Unit = {},
     onNavigateToAppHibernation: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -378,16 +379,16 @@ fun DashboardScreen(
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Button(
-                                        onClick = { viewModel.cleanJunkFiles() },
+                                        onClick = { onNavigateToJunkScanner() },
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = if (isHighContrast) Color.White else Color(0xFF00E676),
                                             contentColor = if (isHighContrast) Color.Black else Color.Black
                                         ),
                                         shape = RoundedCornerShape(6.dp),
-                                        modifier = Modifier.height(30.dp).testTag("junk_alert_clean_now_button"),
+                                        modifier = Modifier.height(34.dp).testTag("junk_alert_clean_now_button"),
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                                     ) {
-                                        Text("CLEAN NOW", fontSize = 10.sp, fontWeight = FontWeight.Black)
+                                        Text("OPEN JUNK SCANNER", fontSize = 10.sp, fontWeight = FontWeight.Black)
                                     }
                                 }
                             }
@@ -606,6 +607,38 @@ fun DashboardScreen(
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Dedicated Junk File Scanner Launch Button
+                    Button(
+                        onClick = {
+                            performActionHaptic(isConfirm = false)
+                            onNavigateToJunkScanner()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.onPrimaryContainer
+                        ),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("dashboard_open_junk_scanner_button"),
+                        contentPadding = PaddingValues(horizontal = 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Open Junk File Scanner",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "JUNK FILE SCANNER • CACHE & TEMP CLEANER",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
                     }
                 }
             }

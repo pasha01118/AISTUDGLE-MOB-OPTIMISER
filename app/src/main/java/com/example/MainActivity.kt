@@ -115,6 +115,7 @@ import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.DeepScanScreen
 import com.example.ui.screens.HardwareScreen
+import com.example.ui.screens.JunkScannerScreen
 import com.example.ui.screens.LogScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.AgentCoreScreen
@@ -130,6 +131,7 @@ enum class ScreenTab {
     DASHBOARD,
     BATTERY_HEALTH,
     DEEP_SCAN,
+    JUNK_SCANNER,
     APP_HIBERNATION,
     HARDWARE,
     WIDGETS,
@@ -224,6 +226,7 @@ class MainActivity : ComponentActivity() {
                                             ScreenTab.DASHBOARD -> "Optimise"
                                             ScreenTab.BATTERY_HEALTH -> "Battery"
                                             ScreenTab.DEEP_SCAN -> "Deep Scan"
+                                            ScreenTab.JUNK_SCANNER -> "Junk Scanner"
                                             ScreenTab.APP_HIBERNATION -> "Hibernation"
                                             ScreenTab.HARDWARE -> "Specs"
                                             ScreenTab.WIDGETS -> "Widgets"
@@ -274,6 +277,7 @@ class MainActivity : ComponentActivity() {
                                             onNavigateToLogs = { currentTab = ScreenTab.LOGS },
                                             onNavigateToBatteryHealth = { currentTab = ScreenTab.BATTERY_HEALTH },
                                             onNavigateToDeepScan = { currentTab = ScreenTab.DEEP_SCAN },
+                                            onNavigateToJunkScanner = { currentTab = ScreenTab.JUNK_SCANNER },
                                             onNavigateToAppHibernation = { currentTab = ScreenTab.APP_HIBERNATION },
                                             modifier = Modifier.fillMaxSize()
                                         )
@@ -283,6 +287,11 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier.fillMaxSize()
                                         )
                                         ScreenTab.DEEP_SCAN -> DeepScanScreen(
+                                            viewModel = viewModel,
+                                            onBack = { currentTab = ScreenTab.DASHBOARD },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        ScreenTab.JUNK_SCANNER -> JunkScannerScreen(
                                             viewModel = viewModel,
                                             onBack = { currentTab = ScreenTab.DASHBOARD },
                                             modifier = Modifier.fillMaxSize()
