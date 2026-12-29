@@ -33,7 +33,6 @@ jobs:
       #    (avoids failing fork/Dependabot PRs that do not receive repo secrets).
       - name: Run Codacy Analysis CLI
         uses: codacy/analysis-cli-action@v1
-        continue-on-error: true
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
           upload: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
@@ -42,15 +41,21 @@ jobs:
           gh-code-scanning-compat: true
           max-allowed-issues: 2147483647  # Never fail the step on findings
 
-      # 3. Merge SARIF runs into a single run.
-      #    Codacy emits one run per engine; GitHub rejects multiple runs
-      #    sharing the same category since 2025-07-22.
-      - name: Merge SARIF runs into single run
+      # 3. Require a valid scan report and normalize its runs.
+      - name: Validate and normalize SARIF
+        shell: bash
         run: |
+          set -euo pipefail
           if [ ! -s results.sarif ]; then
-            echo '{"$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json","version":"2.1.0","runs":[{"tool":{"driver":{"name":"Codacy","rules":[]}},"results":[]}]}' > results.sarif
+            echo "::error::Codacy did not produce a SARIF report."
+            exit 1
           fi
-
+          jq -e '
+            .version == "2.1.0" and
+            (.runs | type == "array" and length > 0) and
+            all(.runs[]; (.tool.driver.name | type == "string" and length > 0) and
+                 ((.results // []) | type == "array"))
+          ' results.sarif >/dev/null
           jq '
             if (.runs | length) > 1 then
               .runs = [{
@@ -64,10 +69,12 @@ jobs:
                 "results": [.runs[].results[]?]
               }]
             else . end
-          ' results.sarif > merged.sarif && mv merged.sarif results.sarif
+          ' results.sarif > merged.sarif
+          mv merged.sarif results.sarif
 
-      # 4. Upload the merged SARIF to GitHub code scanning.
+      # 4. Upload real reports, including valid zero-finding scans.
       - name: Upload SARIF results file
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif
