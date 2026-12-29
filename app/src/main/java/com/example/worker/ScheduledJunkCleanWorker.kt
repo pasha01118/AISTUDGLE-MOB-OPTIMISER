@@ -53,30 +53,23 @@ class ScheduledJunkCleanWorker(
             val tickApkRemnants = prefs.getBoolean(JunkCleanupPrefs.KEY_TICK_APK_REMNANTS, false)
             val tickTempThumbnails = prefs.getBoolean(JunkCleanupPrefs.KEY_TICK_TEMP_THUMBNAILS, true)
 
-            val selectedCategories = mutableListOf<String>()
-            var reclaimedMB = 0
-
-            // Safely clear app-private cache files when cache/thumbnail checkboxes are ticked
-            var realBytesCleared = 0L
+            val allowedCategories = mutableSetOf<com.example.scanner.JunkCategory>()
+            val selectedLabels = mutableListOf<String>()
             if (tickSysCache) {
-                selectedCategories.add("System App Cache")
-                realBytesCleared += clearDirSafely(applicationContext.cacheDir)
-                reclaimedMB += 142
+                allowedCategories.add(com.example.scanner.JunkCategory.APP_CACHE)
+                selectedLabels.add("Application Cache")
             }
             if (tickObsoleteLogs) {
-                selectedCategories.add("Obsolete Sentinel Logs")
-                reclaimedMB += 68
+                allowedCategories.add(com.example.scanner.JunkCategory.STALE_LOGS)
+                selectedLabels.add("Logs & Crash Dumps")
             }
             if (tickApkRemnants) {
-                selectedCategories.add("Residual Installer Remnants")
-                reclaimedMB += 118
+                allowedCategories.add(com.example.scanner.JunkCategory.TEMP_FILES)
+                selectedLabels.add("Temporary & Partial Files")
             }
             if (tickTempThumbnails) {
-                selectedCategories.add("Temp Thumbnails & Cache")
-                applicationContext.externalCacheDir?.let { extCache ->
-                    realBytesCleared += clearDirSafely(extCache)
-                }
-                reclaimedMB += 54
+                allowedCategories.add(com.example.scanner.JunkCategory.THUMBNAIL_CACHE)
+                selectedLabels.add("Thumbnails & Previews")
             }
 
             val timestamp = System.currentTimeMillis()
@@ -85,26 +78,48 @@ class ScheduledJunkCleanWorker(
             val db = AppDatabase.getDatabase(applicationContext)
             val repository = OptimiserRepository(applicationContext, db.activityLogDao())
 
-            val summary = if (selectedCategories.isEmpty()) {
+            var reclaimedBytes = 0L
+            var deletedFiles = 0
+
+            if (allowedCategories.isNotEmpty()) {
+                val roots = com.example.scanner.JunkFileScannerEngine.getAppOwnedScanRoots(applicationContext)
+                val report = com.example.scanner.JunkFileScannerEngine.scanDirectories(
+                    roots = roots,
+                    scopeLabel = "Scheduled Safe Auto-Clean"
+                )
+                val targets = report.items.filter { it.category in allowedCategories }
+                if (targets.isNotEmpty()) {
+                    val cleanResult = com.example.scanner.JunkFileScannerEngine.cleanSelectedFiles(
+                        selectedItems = targets,
+                        allowedRoots = roots.map { it.first }
+                    )
+                    reclaimedBytes = cleanResult.reclaimedBytes
+                    deletedFiles = cleanResult.deletedFilesCount
+                }
+            }
+
+            val reclaimedMbInt = (reclaimedBytes / (1024L * 1024L)).toInt()
+            val readableReclaimed = com.example.scanner.JunkFileScannerEngine.formatBytesReadable(reclaimedBytes)
+
+            val summary = if (selectedLabels.isEmpty()) {
                 "Skipped at $timeLabel — no safe junk categories were ticked."
             } else {
-                val realMbExtra = (realBytesCleared / (1024L * 1024L)).toInt()
-                val totalFreed = reclaimedMB + realMbExtra
-                "Auto-cleaned $totalFreed MB across ${selectedCategories.size} ticked categories (${selectedCategories.joinToString(", ")}) at $timeLabel"
+                "Verified auto-clean removed $deletedFiles files ($readableReclaimed) across ${selectedLabels.joinToString(", ")} at $timeLabel"
             }
 
             prefs.edit()
                 .putLong(JunkCleanupPrefs.KEY_LAST_RUN_TIMESTAMP, timestamp)
                 .putString(JunkCleanupPrefs.KEY_LAST_RUN_SUMMARY, summary)
-                .putInt(JunkCleanupPrefs.KEY_LAST_RUN_MB, reclaimedMB)
+                .putInt(JunkCleanupPrefs.KEY_LAST_RUN_MB, reclaimedMbInt)
                 .apply()
 
             repository.insertLog(
                 type = "SCHEDULED_JUNK_CLEAN",
                 description = summary,
                 detailsMap = mapOf(
-                    "categories" to selectedCategories.joinToString(", "),
-                    "reclaimed_mb" to reclaimedMB.toString(),
+                    "categories" to selectedLabels.joinToString(", "),
+                    "deleted_files" to deletedFiles.toString(),
+                    "reclaimed_bytes" to reclaimedBytes.toString(),
                     "safe_mode" to "true",
                     "run_time" to timeLabel
                 )
@@ -112,8 +127,10 @@ class ScheduledJunkCleanWorker(
 
             Result.success(
                 workDataOf(
-                    "reclaimed_mb" to reclaimedMB,
-                    "categories_count" to selectedCategories.size,
+                    "reclaimed_mb" to reclaimedMbInt,
+                    "reclaimed_bytes" to reclaimedBytes,
+                    "deleted_files" to deletedFiles,
+                    "categories_count" to selectedLabels.size,
                     "summary" to summary
                 )
             )
@@ -121,27 +138,6 @@ class ScheduledJunkCleanWorker(
             e.printStackTrace()
             Result.retry()
         }
-    }
-
-    private fun clearDirSafely(dir: File?): Long {
-        if (dir == null || !dir.exists() || !dir.isDirectory) return 0L
-        var freed = 0L
-        dir.listFiles()?.forEach { child ->
-            try {
-                if (child.isDirectory) {
-                    freed += clearDirSafely(child)
-                    child.delete()
-                } else {
-                    val length = child.length()
-                    if (child.delete()) {
-                        freed += length
-                    }
-                }
-            } catch (_: Exception) {
-                // Skip locked files safely
-            }
-        }
-        return freed
     }
 }
 

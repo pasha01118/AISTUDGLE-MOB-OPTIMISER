@@ -43,6 +43,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import com.example.ui.components.AiProviderKeyShortcutsStrip
+import com.example.ui.components.ProviderKeyShortcutChip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -68,15 +70,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import com.example.ui.components.CloudAccountCard
+import com.example.ui.components.MobileActionsOfflineCard
+import com.example.viewmodel.CloudSyncViewModel
 import com.example.viewmodel.OptimiserViewModel
 import com.example.worker.SmartPowerScheduler
 
 @Composable
 fun SettingsScreen(
     viewModel: OptimiserViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val activityLogs by viewModel.activityLogs.collectAsState()
     val isDark by viewModel.isDarkTheme.collectAsState()
     val isHighContrast by viewModel.isHighContrast.collectAsState()
     val showSentinelFloatingButton by viewModel.showSentinelFloatingButton.collectAsState()
@@ -146,6 +153,24 @@ fun SettingsScreen(
                 text = "Manage system themes, credentials, API endpoints, and clean data logs",
                 style = MaterialTheme.typography.bodySmall,
                 color = activeSubTextColor
+            )
+        }
+
+        // --- 0. Firebase Cloud Account & Sync Card ---
+        if (cloudSyncViewModel != null) {
+            CloudAccountCard(
+                cloudSyncViewModel = cloudSyncViewModel,
+                isDark = isDark,
+                isHighContrast = isHighContrast,
+                isAutoJunkCleanEnabled = isAutoJunkCleanEnabled,
+                isSmartPowerScheduleEnabled = isSmartPowerScheduleEnabled,
+                sleepStartHour = sleepStartHour,
+                sleepStartMinute = sleepStartMinute,
+                sleepEndHour = sleepEndHour,
+                sleepEndMinute = sleepEndMinute,
+                onSyncLogsRequested = {
+                    cloudSyncViewModel.syncRecentLocalLogs(activityLogs)
+                }
             )
         }
 
@@ -557,13 +582,20 @@ fun SettingsScreen(
                     color = activeSubTextColor
                 )
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+
+                AiProviderKeyShortcutsStrip(
+                    isHighContrast = isHighContrast,
+                    highlightedProvider = activeProvider
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Button(
                     onClick = { showAiModal = true },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .height(48.dp)
                         .testTag("open_ai_modal_button"),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isHighContrast) Color.White else MaterialTheme.colorScheme.primary,
@@ -571,12 +603,18 @@ fun SettingsScreen(
                     ),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("CONFIGURE AI CHANNELS (9 PLATFORMS)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("CONFIGURE AI CHANNELS (11 PLATFORMS)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // --- 9-Platform AI API Settings Dialog Modal ---
+        // --- 2B. Google AI Edge Gallery MobileActions-270M Offline Micro-Ecosystem Card ---
+        MobileActionsOfflineCard(
+            viewModel = viewModel,
+            isHighContrast = isHighContrast
+        )
+
+        // --- Multi-Platform AI API Settings Dialog Modal ---
         if (showAiModal) {
             var localProvider by remember { mutableStateOf(activeProvider) }
             var localGeminiKey by remember { mutableStateOf(geminiKey) }
@@ -634,8 +672,10 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             val listProviders = listOf(
-                                "Optina Agent", "Gemini", "OpenAI", "OpenRouter", "Ollama Cloud",
-                                "Grok AI (xAI)", "Hugging Face", "Mistral API", "Qwen AI", "Venice AI", "Offline Small Model (Simulation)", "Custom Free"
+                                "Optina Agent", "Firebase Gemini (Zero-Key)", "Qwen3-0.6B (Offline)",
+                                "Gemini", "OpenAI", "OpenRouter", "Ollama Cloud",
+                                "Grok AI (xAI)", "Hugging Face", "Mistral API", "Qwen AI", "Venice AI",
+                                "Offline Small Model (Simulation)", "Custom Free"
                             )
                             listProviders.forEach { p ->
                                 val isSel = localProvider == p
@@ -681,6 +721,11 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(4.dp))
 
+                        ProviderKeyShortcutChip(
+                            providerName = localProvider,
+                            isHighContrast = isHighContrast
+                        )
+
                         // Dynamic Section Info and Fields
                         when (localProvider) {
                             "Optina Agent" -> {
@@ -692,7 +737,43 @@ fun SettingsScreen(
                                         Icon(Icons.Default.Info, "", tint = activeTextColor, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            "Optina Agent acts as an autonomous aggregator under your behavioural command. It routes queries dynamically to Gemini/OpenAI if their keys are configured, or automatically falls back to offline models.",
+                                            "Optina Agent routes automatically to Zero-Key Firebase Gemini 4 Hydrogen right after Gmail Sign-In (or on-device Qwen3-0.6B LiteRT-LM if set as default/fallback), and honors any custom API keys you add.",
+                                            fontSize = 9.sp,
+                                            color = activeSubTextColor
+                                        )
+                                    }
+                                }
+                                AiProviderKeyShortcutsStrip(
+                                    isHighContrast = isHighContrast,
+                                    highlightedProvider = "Gemini"
+                                )
+                            }
+                            "Firebase Gemini (Zero-Key)" -> {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = cardBgColor),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.Info, "", tint = activeTextColor, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            "Powered by Firebase AI Logic & App Check (gemini-4-hydrogen with automatic gemini-3.5-flash-lite failover). Works immediately after Google/Gmail Sign-In with zero API key setup.",
+                                            fontSize = 9.sp,
+                                            color = activeSubTextColor
+                                        )
+                                    }
+                                }
+                            }
+                            "Qwen3-0.6B (Offline)", "MobileActions-270M (Offline)" -> {
+                                Card(
+                                    colors = CardDefaults.cardColors(containerColor = cardBgColor),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Default.Info, "", tint = activeTextColor, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            "Runs ungated Apache-2.0 Qwen3-0.6B (or optional MobileActions-270M) 100% locally via LiteRT-LM with zero Hugging Face token required. Tap 1-Tap Download in the card above.",
                                             fontSize = 9.sp,
                                             color = activeSubTextColor
                                         )

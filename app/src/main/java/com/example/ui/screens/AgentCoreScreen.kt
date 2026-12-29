@@ -25,6 +25,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.data.firebase.CloudUiState
+import com.example.ui.components.MobileActionsOfflineCard
+import com.example.viewmodel.CloudSyncViewModel
 import com.example.viewmodel.OptimiserViewModel
 import androidx.compose.ui.window.Dialog
 
@@ -32,6 +38,7 @@ import androidx.compose.ui.window.Dialog
 @Composable
 fun AgentCoreScreen(
     viewModel: OptimiserViewModel,
+    cloudSyncViewModel: CloudSyncViewModel? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -47,6 +54,22 @@ fun AgentCoreScreen(
     
     val thinkingStatus by viewModel.thinkingStatus.collectAsState()
     val thinkingSteps by viewModel.thinkingSteps.collectAsState()
+    val hasValidGeminiKey by viewModel.hasValidUserGeminiKey.collectAsState()
+    val useOfflineDefault by viewModel.useOfflineMobileActionsAsDefault.collectAsState()
+    val isAutonomousGeminiRunning by viewModel.isAutonomousGeminiRunning.collectAsState()
+    val lastAutonomousGeminiSummary by viewModel.lastAutonomousGeminiSummary.collectAsState()
+
+    val cloudSkillsState = cloudSyncViewModel?.cloudSkillsState?.collectAsStateWithLifecycle()?.value
+    val cloudMemoriesState = cloudSyncViewModel?.cloudMemoriesState?.collectAsStateWithLifecycle()?.value
+    val isCloudSyncing = cloudSyncViewModel?.isSyncing?.collectAsStateWithLifecycle()?.value ?: false
+    val cloudSyncFeedback = cloudSyncViewModel?.syncFeedback?.collectAsStateWithLifecycle()?.value
+
+    LaunchedEffect(cloudSyncFeedback) {
+        cloudSyncFeedback?.let { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            cloudSyncViewModel?.clearFeedback()
+        }
+    }
 
     // Dialog state controllers
     var showAddSkillDialog by remember { mutableStateOf(false) }
@@ -192,6 +215,184 @@ fun AgentCoreScreen(
                     }
                 }
             }
+        }
+
+        // --- SECTION 1B: AUTONOMOUS GEMINI AGENT & CLOUD FIRESTORE SYNC ---
+        item {
+            val cloudSkillCount = (cloudSkillsState as? CloudUiState.Success)?.data?.size
+            val cloudMemoryCount = (cloudMemoriesState as? CloudUiState.Success)?.data?.size
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(
+                        1.dp,
+                        if (isHighContrast) Color.White else if (hasValidGeminiKey) neonGreen.copy(alpha = 0.7f) else outlineColor,
+                        RoundedCornerShape(16.dp)
+                    )
+                    .testTag("agent_core_gemini_cloud_card"),
+                colors = CardDefaults.cardColors(containerColor = contrastCard)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = "Gemini Autonomous Agent Core",
+                                tint = neonGreen,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "GEMINI AUTONOMOUS ORCHESTRATOR",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (isHighContrast) Color.Yellow else Color.White
+                                )
+                                Text(
+                                    text = if (useOfflineDefault) {
+                                        "On-Device LiteRT-LM (Qwen3-0.6B) Default Active"
+                                    } else if (hasValidGeminiKey) {
+                                        "Gemini Personal Key Active + Zero-Key Firebase Fallback"
+                                    } else {
+                                        "Zero-Key Gemini 4 Hydrogen Active via Firebase AI Logic"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = neonGreen
+                                )
+                            }
+                        }
+                    }
+
+                    if (cloudSyncViewModel != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = if (cloudSkillCount != null && cloudMemoryCount != null) {
+                                "Cloud Firestore Mirror: $cloudSkillCount skills • $cloudMemoryCount memories synced"
+                            } else {
+                                "Cloud Firestore Mirror: Connecting..."
+                            },
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = subtitleTextColor
+                        )
+                    }
+
+                    if (!lastAutonomousGeminiSummary.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.Black.copy(alpha = 0.35f))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = lastAutonomousGeminiSummary!!,
+                                fontSize = 11.sp,
+                                color = bodyTextColor,
+                                lineHeight = 15.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Button(
+                        onClick = {
+                            viewModel.runAutonomousGeminiCycle { cat, content, imp ->
+                                cloudSyncViewModel?.syncNewAgentMemory(cat, content, imp)
+                            }
+                        },
+                        enabled = !isAutonomousGeminiRunning,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("agent_core_run_gemini_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isHighContrast) Color.White else neonGreen,
+                            contentColor = Color.Black
+                        )
+                    ) {
+                        if (isAutonomousGeminiRunning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.Black
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "RUNNING GEMINI CYCLE...",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Bolt,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.agent_core_run_gemini),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+
+                    if (cloudSyncViewModel != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { cloudSyncViewModel.syncAgentCoreState(skills, memories) },
+                            enabled = !isCloudSyncing,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("agent_core_sync_cloud_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, if (isHighContrast) Color.White else neonGreen.copy(alpha = 0.6f))
+                        ) {
+                            if (isCloudSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(15.dp),
+                                    strokeWidth = 2.dp,
+                                    color = neonGreen
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Filled.CloudSync,
+                                    contentDescription = stringResource(R.string.agent_core_sync_cloud),
+                                    tint = if (isHighContrast) Color.White else neonGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+                            Text(
+                                text = stringResource(R.string.agent_core_sync_cloud),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isHighContrast) Color.White else neonGreen
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- SECTION 1C: GOOGLE AI EDGE GALLERY MOBILEACTIONS-270M OFFLINE MICRO-ECOSYSTEM ---
+        item {
+            MobileActionsOfflineCard(
+                viewModel = viewModel,
+                isHighContrast = isHighContrast
+            )
         }
 
         // --- SECTION 2: LIVE THINKING & REASONING ENGINE ---

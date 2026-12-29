@@ -1,0 +1,286 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile & Cloud Preferences",
+      "description": "Authenticated user's synced Mobile Optimiser configuration and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown in the synced profile card."
+        },
+        "darkThemeEnabled": {
+          "type": "boolean",
+          "description": "Whether AMOLED dark theme mode is enabled."
+        },
+        "highContrastEnabled": {
+          "type": "boolean",
+          "description": "Whether high-contrast accessibility mode is enabled."
+        },
+        "autoJunkCleanEnabled": {
+          "type": "boolean",
+          "description": "Whether automated RAM-triggered junk cleaning is enabled."
+        },
+        "smartPowerEnabled": {
+          "type": "boolean",
+          "description": "Whether smart power scheduling during sleep hours is enabled."
+        },
+        "sleepStartHour": {
+          "type": "integer",
+          "description": "Smart power schedule start hour (0-23)."
+        },
+        "sleepStartMinute": {
+          "type": "integer",
+          "description": "Smart power schedule start minute (0-59)."
+        },
+        "sleepEndHour": {
+          "type": "integer",
+          "description": "Smart power schedule end hour (0-23)."
+        },
+        "sleepEndMinute": {
+          "type": "integer",
+          "description": "Smart power schedule end minute (0-59)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "darkThemeEnabled",
+        "highContrastEnabled",
+        "autoJunkCleanEnabled",
+        "smartPowerEnabled",
+        "sleepStartHour",
+        "sleepStartMinute",
+        "sleepEndHour",
+        "sleepEndMinute",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudOptimizationLog": {
+      "title": "Cloud Optimization Log",
+      "description": "Synced optimization and diagnostic audit record belonging to a signed-in user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the owner."
+        },
+        "activityType": {
+          "type": "string",
+          "description": "Uppercase optimization category code (e.g., JUNK_CLEAN, BATTERY_SAVER, CLOUD_SYNC)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Human-readable description of the optimization event."
+        },
+        "deviceModel": {
+          "type": "string",
+          "description": "Device model identifier where the optimization ran."
+        },
+        "summaryNote": {
+          "type": "string",
+          "description": "Optional summary note attached to the synced audit entry."
+        },
+        "recordedAtMs": {
+          "type": "integer",
+          "description": "Original device event timestamp in epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "activityType",
+        "description",
+        "deviceModel",
+        "recordedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackupSnapshot": {
+      "title": "Cloud Backup Snapshot",
+      "description": "Synced backup snapshot metadata for cross-device audit tracking.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the owner."
+        },
+        "note": {
+          "type": "string",
+          "description": "User-supplied label or note describing the backup snapshot."
+        },
+        "recordsCount": {
+          "type": "integer",
+          "description": "Number of activity log records captured in the snapshot."
+        },
+        "deviceModel": {
+          "type": "string",
+          "description": "Device model that created the snapshot."
+        },
+        "encryptedDigest": {
+          "type": "string",
+          "description": "Optional integrity digest of the encrypted backup payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "note",
+        "recordsCount",
+        "deviceModel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudAgentSkill": {
+      "title": "Cloud Agent Skill",
+      "description": "Synced autonomous optimization skill belonging to the user's Agent Core.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the owner."
+        },
+        "name": {
+          "type": "string",
+          "description": "Skill display name."
+        },
+        "description": {
+          "type": "string",
+          "description": "Capability summary executed by the autonomous agent."
+        },
+        "level": {
+          "type": "integer",
+          "description": "Skill progression level (1-100)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ENABLED", "TUNING", "SLEEPING"],
+          "description": "Operational state of the agent skill."
+        },
+        "source": {
+          "type": "string",
+          "description": "Origin of the skill (e.g., Core, Gemini, GitHub)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "description",
+        "level",
+        "status",
+        "source",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudAgentMemory": {
+      "title": "Cloud Agent Memory",
+      "description": "Synced behavioral rule or optimization insight learned by the Gemini Agent Core.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Authentication UID of the owner."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["BEHAVIOR", "PREFERENCE", "SYSTEM_RULE", "OBSERVATION"],
+          "description": "Memory classification category."
+        },
+        "content": {
+          "type": "string",
+          "description": "Learned optimization rule or preference text."
+        },
+        "importance": {
+          "type": "integer",
+          "description": "Priority weighting from 1 to 10."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every write."
+        }
+      },
+      "required": [
+        "userId",
+        "category",
+        "content",
+        "importance",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private owner-only profile and synced Mobile Optimiser settings."
+    },
+    "/users/{userId}/optimization_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CloudOptimizationLog" },
+      "description": "User-scoped subcollection storing synced optimization audit records."
+    },
+    "/users/{userId}/cloud_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/CloudBackupSnapshot" },
+      "description": "User-scoped subcollection storing synced backup snapshot records."
+    },
+    "/users/{userId}/agent_skills/{skillId}": {
+      "schema": { "$ref": "#/entities/CloudAgentSkill" },
+      "description": "User-scoped subcollection storing synced autonomous Agent Core skills."
+    },
+    "/users/{userId}/agent_memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/CloudAgentMemory" },
+      "description": "User-scoped subcollection storing synced Gemini Agent Core memories."
+    }
+  }
+}

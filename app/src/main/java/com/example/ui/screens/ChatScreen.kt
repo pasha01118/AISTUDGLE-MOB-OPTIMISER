@@ -48,6 +48,8 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import com.example.ui.components.AiProviderKeyShortcutsStrip
+import com.example.ui.components.GeminiByokStatusCard
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -195,139 +197,12 @@ fun ChatScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                // --- 1. GMail Secure OAuth panel (Top Sticky) ---
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 8.dp)
-                .border(1.dp, activeBorderColor, RoundedCornerShape(12.dp)),
-            colors = CardDefaults.cardColors(containerColor = cardBg),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                if (userProfile == null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .background(Color.Red.copy(alpha = 0.15f), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("G", fontWeight = FontWeight.Bold, color = Color.Red, fontSize = 20.sp)
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    "Google GMail API Sync",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = activeTextColor
-                                )
-                                Text(
-                                    "Unlock multi-device snapshot storage",
-                                    fontSize = 10.sp,
-                                    color = activeSubTextColor
-                                )
-                            }
-                        }
-
-                        Button(
-                            onClick = { viewModel.signInWithGmailOAuth() },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isHighContrast) Color.White else Color.Red,
-                                contentColor = if (isHighContrast) Color.Black else Color.White
-                            ),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier
-                                .height(38.dp)
-                                .testTag("gmail_sign_in_button")
-                        ) {
-                            if (isAuthLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = if (isHighContrast) Color.Black else Color.White
-                                )
-                            } else {
-                                Icon(Icons.Default.Login, contentDescription = "", modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("GMail OAuth", fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer)
-                                    .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Default.AccountCircle, contentDescription = "GMail Account profile", tint = MaterialTheme.colorScheme.onPrimaryContainer)
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    userProfile!!.displayName,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = activeTextColor
-                                )
-                                Text(
-                                    userProfile!!.email,
-                                    fontSize = 11.sp,
-                                    color = activeSubTextColor
-                                )
-                            }
-                        }
-
-                        IconButton(
-                            onClick = { viewModel.signOutGmail() },
-                            modifier = Modifier.testTag("gmail_sign_out_button")
-                        ) {
-                            Icon(
-                                Icons.Default.Logout,
-                                contentDescription = "Log out from Google",
-                                tint = if (isHighContrast) Color.White else Color.Gray,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Security,
-                            contentDescription = "",
-                            tint = if (isHighContrast) Color.White else Color(0xFF4CAF50),
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Authenticated via GMail sync. Multi-device backups live.",
-                            fontSize = 9.sp,
-                            color = activeSubTextColor,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
+                // --- 1. Authenticated Google Account & Personal Free-Tier Gemini BYOK Hub ---
+                GeminiByokStatusCard(
+                    viewModel = viewModel,
+                    isHighContrast = isHighContrast
+                )
             }
-        }
-    }
 
     item {
         // --- 2. Perplexity Header: Active Model Dropdown & Switch Toggle ---
@@ -385,8 +260,9 @@ fun ChatScreen(
                             modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                         ) {
                             val providers = listOf(
-                                "Optina Agent", "Gemini", "OpenAI", "OpenRouter", 
-                                "Ollama Cloud", "Grok AI (xAI)", "Hugging Face", 
+                                "Optina Agent", "Firebase Gemini (Zero-Key)", "Qwen3-0.6B (Offline)",
+                                "Gemini", "OpenAI", "OpenRouter",
+                                "Ollama Cloud", "Grok AI (xAI)", "Hugging Face",
                                 "Mistral API", "Qwen AI", "Venice AI", "Offline Small Model (Simulation)", "Custom Free"
                             )
                             providers.forEach { prov ->
@@ -499,6 +375,15 @@ fun ChatScreen(
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                HorizontalDivider(color = dividerColor, thickness = 0.5.dp)
+                Spacer(modifier = Modifier.height(6.dp))
+
+                AiProviderKeyShortcutsStrip(
+                    isHighContrast = isHighContrast,
+                    highlightedProvider = selectedAiProvider
+                )
             }
         }
     }
@@ -1266,6 +1151,67 @@ fun ChatScreen(
             }
         }
 
+        // --- Explicit User Confirmation Gate for AI-Proposed Actions ---
+        val pendingProposal by viewModel.pendingAiActionProposal.collectAsState()
+        pendingProposal?.let { proposal ->
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
+                    .testTag("ai_action_confirmation_card"),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isHighContrast) Color.Black else MaterialTheme.colorScheme.surfaceVariant
+                ),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Text(
+                        text = "CONFIRM AI-PROPOSED ACTION",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (isHighContrast) Color.Yellow else MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    proposal.actions.forEach { action ->
+                        Text(
+                            text = "• ${action.displayName}: ${action.description}",
+                            fontSize = 11.sp,
+                            color = activeTextColor,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.dismissPendingAiAction() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ai_action_dismiss_btn"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Dismiss", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = { viewModel.confirmPendingAiAction() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ai_action_confirm_btn"),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("Approve & Run", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                }
+            }
+        }
+
         // --- 5. Quick Touch Prompt suggestions ---
         FlowRow(
             modifier = Modifier
@@ -1274,10 +1220,10 @@ fun ChatScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             listOf(
-                "Clean up residual cache junk [CLEAN_JUNK]" to "Clean System Cache",
-                "Reduce system drain [BATTERY_SAVER]" to "Regulate Battery Saving",
-                "Force hibernation on idling leakers" to "Freeze dynamic apps",
-                "Run E2E backup snapshot of local logs" to "Save snapshot backup"
+                "Please suggest clearing Mobile Optimiser's app cache" to "Clear App Cache",
+                "Help me enable the Eco Power Profile and check battery health" to "Eco Power Profile",
+                "Run a live device telemetry health audit" to "Live Health Audit",
+                "Create an encrypted local backup snapshot of my logs" to "Save Encrypted Backup"
             ).forEach { (triggerText, chipsTitle) ->
                 Box(
                     modifier = Modifier

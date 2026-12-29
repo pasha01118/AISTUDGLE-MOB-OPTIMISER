@@ -1,7 +1,3 @@
-# This workflow uses actions that are not certified by GitHub.
-# They are provided by a third-party and are governed by
-# separate terms of service, privacy policy, and support documentation.
-
 name: Codacy Security Scan
 
 on:
@@ -20,9 +16,10 @@ jobs:
     name: Codacy Security Scan
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      security-events: write
-      actions: read
+      contents: read          # Required for actions/checkout
+      security-events: write  # Required to upload SARIF
+      actions: read           # Required for private repos (run status)
+
     steps:
       # 1. Checkout the exact commit to be analyzed.
       #    For PRs, analyze the head commit (not the merge commit).
@@ -32,45 +29,52 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       # 2. Run the Codacy Analysis CLI.
-      #    This writes a SARIF file containing findings.
+      #    Only upload to Codacy dashboard when CODACY_PROJECT_TOKEN is available
+      #    (avoids failing fork/Dependabot PRs that do not receive repo secrets).
       - name: Run Codacy Analysis CLI
         uses: codacy/analysis-cli-action@v1
         with:
           project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          upload: true                 # Upload results to Codacy dashboard
-          output: results.sarif        # Default output filename
+          upload: ${{ secrets.CODACY_PROJECT_TOKEN != '' }}
+          output: results.sarif
           format: sarif
           gh-code-scanning-compat: true
-          max-allowed-issues: 2147483647
+          max-allowed-issues: 2147483647  # Never fail the step on findings
 
-      - name: Validate SARIF and detect results
-        id: sarif_check
+      # 3. Require a valid scan report and normalize its runs.
+      - name: Validate and normalize SARIF
         shell: bash
         run: |
-          set +e
-          has_results="false"
-          should_upload="true"
-
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]; then
-              should_upload="false"
-            fi
+          set -euo pipefail
+          if [ ! -s results.sarif ]; then
+            echo "::error::Codacy did not produce a SARIF report."
+            exit 1
           fi
+          jq -e '
+            .version == "2.1.0" and
+            (.runs | type == "array" and length > 0) and
+            all(.runs[]; (.tool.driver.name | type == "string" and length > 0) and
+                 ((.results // []) | type == "array"))
+          ' results.sarif >/dev/null
+          jq '
+            if (.runs | length) > 1 then
+              .runs = [{
+                "tool": {
+                  "driver": {
+                    "name": "Codacy",
+                    "informationUri": "https://www.codacy.com",
+                    "rules": ([.runs[].tool.driver.rules[]?] | unique_by(.id))
+                  }
+                },
+                "results": [.runs[].results[]?]
+              }]
+            else . end
+          ' results.sarif > merged.sarif
+          mv merged.sarif results.sarif
 
-          if [ -f results.sarif ] && jq empty results.sarif 2>/dev/null; then
-            count=$(jq '[.runs[]?.results[]?] | length' results.sarif 2>/dev/null || echo 0)
-            if [ -n "$count" ] && [ "$count" -gt 0 ]; then
-              has_results="true"
-            fi
-          fi
-
-          echo "has_results=$has_results"
-          echo "should_upload=$should_upload"
-          echo "has_results=$has_results" >> "$GITHUB_OUTPUT"
-          echo "should_upload=$should_upload" >> "$GITHUB_OUTPUT"
-
-      - name: Upload SARIF to GitHub
-        if: steps.sarif_check.outputs.has_results == 'true' && steps.sarif_check.outputs.should_upload == 'true'
+      # 4. Upload real reports, including valid zero-finding scans.
+      - name: Upload SARIF results file
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif

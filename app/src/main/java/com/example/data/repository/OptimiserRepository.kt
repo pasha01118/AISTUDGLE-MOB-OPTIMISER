@@ -123,14 +123,24 @@ class OptimiserRepository(
             val availableBytes = availableBlocks * blockSize
             val usedBytes = totalBytes - availableBytes
 
+            val ownCacheBytes = measureDirectoryBytes(context.cacheDir)
             StorageInfo(
                 totalMB = totalBytes / (1024 * 1024),
                 usedMB = usedBytes / (1024 * 1024),
-                junkMB = (usedBytes % 1234) / (1024 * 1024) + 120 // Sim system junk estimate
+                junkMB = (ownCacheBytes / (1024 * 1024)).coerceAtLeast(0L)
             )
         } catch (e: Exception) {
-            StorageInfo(64000, 32000, 450)
+            StorageInfo(0L, 0L, 0L)
         }
+    }
+
+    private fun measureDirectoryBytes(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        var sum = 0L
+        dir.listFiles()?.forEach { child ->
+            sum += if (child.isDirectory) measureDirectoryBytes(child) else child.length()
+        }
+        return sum
     }
 
     suspend fun getBatteryInfo(): BatteryInfo = withContext(Dispatchers.IO) {
@@ -596,18 +606,35 @@ class OptimiserRepository(
         moshi.adapter<Map<String, Any>>(type).indent("  ").toJson(exportMap) ?: "{}"
     }
 
-    // Pure simulated list of background apps
+    /**
+     * Queries real launcher-visible user apps installed on the device via Android PackageManager.
+     * Per Android sandbox rules, third-party process RSS memory is restricted, so memoryUsageMB
+     * is reported honestly as 0 (system-managed) rather than fabricated.
+     */
     fun getBackgroundApps(): List<BackgroundApp> {
-        return listOf(
-            BackgroundApp("com.social.network", "SocialFeed Media", 124, true),
-            BackgroundApp("com.video.streaming", "StreamMax TV", 210, true),
-            BackgroundApp("com.mobile.game.runner", "Subway Temple Run", 315, true),
-            BackgroundApp("com.browser.web.explorer", "NetBrowse Pro", 84, false),
-            BackgroundApp("com.music.player", "Acoustic Stream", 48, false),
-            BackgroundApp("com.chat.messaging", "QuickChat Messenger", 95, true),
-            BackgroundApp("com.map.navigation", "GeoNavigator", 112, false),
-            BackgroundApp("com.shopping.cart", "ExpressShop", 60, false)
-        )
+        return try {
+            val pm = context.packageManager
+            val launcherIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+                addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(launcherIntent, 0)
+            resolved
+                .mapNotNull { info ->
+                    val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
+                    if (pkg == context.packageName) return@mapNotNull null
+                    val label = info.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                    BackgroundApp(
+                        packageName = pkg,
+                        appName = label,
+                        memoryUsageMB = 0,
+                        isAsleep = false
+                    )
+                }
+                .distinctBy { it.packageName }
+                .take(12)
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 }
 
